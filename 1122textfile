@@ -1,0 +1,4 @@
+oc exec -n perf-kafka kpt-client -- bash -c "/opt/kafka/bin/kafka-topics.sh --version"
+
+oc exec -n perf-kafka kpt-client -- bash -c "/opt/kafka/bin/kafka-topics.sh --bootstrap-server perf-kafka-cluster-kafka-bootstrap.perf-kafka.svc:9092 --describe --topic transaction_email_notification_topic-pt"
+
