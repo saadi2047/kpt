@@ -1,0 +1,216 @@
+#!/bin/bash
+# kpt-setup.sh - Kafka PT setup / cleanup for perf-kafka
+#   ./kpt-setup.sh check     read-only: brokers, disks, nodes, existing -pt topics
+#   ./kpt-setup.sh pod       MUTATING : create test client pod kpt-client
+#   ./kpt-setup.sh topics    MUTATING : create <topic>-pt (3 partitions, RF 3, minISR 2)
+#   ./kpt-setup.sh payload   copy-in  : build text payload files inside kpt-client
+#   ./kpt-setup.sh status    read-only: client pod, -pt topics, kpt-* groups
+#   ./kpt-setup.sh cleanup   MUTATING : delete -pt topics, kpt-* groups, client pod
+KPT_SETUP_VERSION="2026-12-10.2"
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+[ -f "$DIR/kpt.conf" ] || { echo "ERROR: kpt.conf not found in $DIR"; exit 1; }
+# shellcheck source=kpt.conf
+. "$DIR/kpt.conf"
+CSV="$DIR/topics.csv"
+BRK_SEL="strimzi.io/cluster=${CLUSTER},strimzi.io/broker-role=true"
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+ask()  { printf '%s [y/N]: ' "$1"; read -r a; [ "$a" = "y" ] || [ "$a" = "Y" ]; }
+kx()   { oc exec -n "$NS" "$POD" -- "$@"; }
+pod_ok() { [ "$(oc get pod "$POD" -n "$NS" -o jsonpath='{.status.phase}' 2>/dev/null)" = "Running" ]; }
+need_pod() { pod_ok || die "client pod $POD is not Running - run: ./kpt-setup.sh pod"; }
+topics() { grep -v '^#' "$CSV" | grep -v '^ *$' | cut -d, -f2; }
+pt_list() { kx "$BIN/kafka-topics.sh" --bootstrap-server "$BOOT" --list 2>/dev/null | grep -- "${SUFFIX}\$"; }
+kafka_nodes() { oc get pod -n "$NS" -l "$BRK_SEL" -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort -u; }
+
+[ -f "$CSV" ] || die "topics.csv not found in $DIR"
+
+do_check() {
+  say "== brokers =="
+  oc get pod -n "$NS" -l "$BRK_SEL" -o wide
+  say ""
+  say "== broker disks =="
+  for b in $(oc get pod -n "$NS" -l "$BRK_SEL" -o name); do
+    say "-- ${b#pod/}"
+    oc exec -n "$NS" "${b#pod/}" -c kafka -- df -h /var/lib/kafka/data-0 /var/lib/kafka/data-1 | tail -n +2
+  done
+  say ""
+  say "== kafka nodes =="
+  # shellcheck disable=SC2046
+  oc adm top node $(kafka_nodes)
+  say ""
+  say "== topics.csv =="
+  grep -v '^#' "$CSV" | awk -F, 'NF>=4 {n++; m+=$3; b+=$3*$4} END {printf "%d topics, base %d msg/s, %.2f MB/s\n", n, m, b/1024}'
+  if pod_ok; then
+    say ""
+    say "== existing ${SUFFIX} topics: $(pt_list | wc -l) =="
+  else
+    say ""
+    say "client pod $POD not running yet (next: ./kpt-setup.sh pod)"
+  fi
+}
+
+do_pod() {
+  if pod_ok; then say "$POD already Running"; return; fi
+  IMG=$(oc get pod -n "$NS" -l "$BRK_SEL" -o jsonpath='{.items[0].spec.containers[?(@.name=="kafka")].image}')
+  PSEC=$(oc get pod -n "$NS" -l "$BRK_SEL" -o jsonpath='{.items[0].spec.imagePullSecrets[*].name}')
+  [ -n "$IMG" ] || die "could not read broker image"
+  say "MUTATING (temporary test pod, live - not via GitLab):"
+  say "  pod      : $POD in $NS"
+  say "  image    : $IMG"
+  say "  placement: any node WITHOUT label workload-type=kafka (keeps client CPU off brokers)"
+  say "  resources: request 2 cpu / 12Gi, limit 12 cpu / 24Gi"
+  ask "Create $POD?" || { say "cancelled"; return; }
+  PS=""
+  for s in $PSEC; do PS="$PS
+  - name: $s"; done
+  [ -n "$PS" ] && PS="  imagePullSecrets:$PS"
+  oc apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $POD
+  namespace: $NS
+  labels:
+    app: kpt-client
+  annotations:
+    sidecar.istio.io/inject: "false"
+spec:
+  restartPolicy: Never
+$PS
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: workload-type
+            operator: NotIn
+            values: ["kafka"]
+  containers:
+  - name: client
+    image: $IMG
+    command: ["sleep", "infinity"]
+    resources:
+      requests: {cpu: "2", memory: "12Gi"}
+      limits: {cpu: "12", memory: "24Gi"}
+    volumeMounts:
+    - {name: work, mountPath: $WORK}
+  volumes:
+  - name: work
+    emptyDir: {sizeLimit: 4Gi}
+EOF
+  say "waiting for $POD ..."
+  oc wait pod/"$POD" -n "$NS" --for=condition=Ready --timeout=180s || die "$POD not Ready - check: oc describe pod $POD -n $NS"
+  oc get pod "$POD" -n "$NS" -o wide
+  kx bash -c "test -x $BIN/kafka-producer-perf-test.sh" && say "kafka tools found in $BIN" || say "WARNING: $BIN/kafka-producer-perf-test.sh not found in image"
+}
+
+do_topics() {
+  need_pod
+  N=$(topics | wc -l)
+  say "MUTATING: create $N topics as <name>$SUFFIX"
+  say "  partitions=$PARTS  replication=$RF  min.insync.replicas=$MINISR"
+  say "  first: $(topics | head -1)$SUFFIX   last: $(topics | tail -1)$SUFFIX"
+  ask "Create $N topics?" || { say "cancelled"; return; }
+  ok=0; bad=0
+  for t in $(topics); do
+    if kx "$BIN/kafka-topics.sh" --bootstrap-server "$BOOT" --create --if-not-exists \
+         --topic "$t$SUFFIX" --partitions "$PARTS" --replication-factor "$RF" \
+         --config min.insync.replicas="$MINISR" >/dev/null 2>&1; then
+      ok=$((ok+1)); say "  ok   $t$SUFFIX"
+    else
+      bad=$((bad+1)); say "  FAIL $t$SUFFIX"
+    fi
+  done
+  say "created/present: $ok   failed: $bad"
+  say "now in cluster: $(pt_list | wc -l) topics ending $SUFFIX"
+}
+
+do_payload() {
+  need_pod
+  command -v python3 >/dev/null || die "python3 not found on bastion"
+  TMP="$DIR/payload"
+  mkdir -p "$TMP"
+  # one file per (size, kind): kind n = notification/OTP style (text+numbers), kind t = plain text
+  grep -v '^#' "$CSV" | awk -F, 'NF>=4 {k=($2 ~ /notification|sms|email|push|verification|otp/) ? "n" : "t"; print $4","k}' | sort -u > "$TMP/need.txt"
+  python3 - "$TMP" <<'PY'
+import os, random, string, sys
+out = sys.argv[1]
+random.seed(20261210)
+AN = string.ascii_letters + string.digits
+WORDS = ("payment transaction merchant amount refund status account branch "
+         "settlement report record batch processed request customer order "
+         "credit debit reference value date bank channel").split()
+def note():
+    otp = random.randint(100000, 999999)
+    txn = "TXN%d%06d" % (20261210, random.randint(0, 999999))
+    amt = "%d.%02d" % (random.randint(1, 99999), random.randint(0, 99))
+    return random.choice([
+        "Dear Customer, your OTP is %d for txn %s of Rs %s. Valid 5 min. Do not share. " % (otp, txn, amt),
+        "SBIePay: Rs %s paid to merchant M%07d ref %s on 10-12-2026. OTP %d. " % (amt, random.randint(0, 9999999), txn, otp),
+        "Alert: verification code %d for order ORD%08d amount Rs %s. ref %s. " % (otp, random.randint(0, 99999999), amt, txn)])
+def text():
+    return " ".join(random.choice(WORDS) for _ in range(12)) + " id%08d " % random.randint(0, 99999999)
+for line in open(os.path.join(out, "need.txt")):
+    kb, kind = line.strip().split(",")
+    size = int(float(kb) * 1024)
+    path = os.path.join(out, "p_%sk_%s.txt" % (kb, kind))
+    with open(path, "w") as f:
+        for i in range(1000):
+            s = note() if kind == "n" else text()
+            while len(s) < size:
+                s += " " + "".join(random.choice(AN) for _ in range(random.randint(4, 12)))
+            f.write(s[:size] + "\n")
+    print("built %s  (1000 lines x %d bytes)" % (os.path.basename(path), size))
+PY
+  [ $? -eq 0 ] || die "payload build failed"
+  kx mkdir -p "$WORK"
+  for f in "$TMP"/p_*.txt; do
+    oc exec -i -n "$NS" "$POD" -- sh -c "cat > $WORK/$(basename "$f")" < "$f" || die "copy failed: $f"
+  done
+  say "in pod:"
+  kx sh -c "ls -l $WORK/p_*.txt"
+}
+
+do_status() {
+  oc get pod "$POD" -n "$NS" -o wide 2>/dev/null || say "$POD: not present"
+  pod_ok || return
+  say "${SUFFIX} topics: $(pt_list | wc -l)"
+  say "kpt groups:"
+  kx "$BIN/kafka-consumer-groups.sh" --bootstrap-server "$BOOT" --list 2>/dev/null | grep '^kpt-' || say "  none"
+  say "payload files:"
+  kx sh -c "ls -l $WORK/p_*.txt 2>/dev/null" || say "  none (run: ./kpt-setup.sh payload)"
+}
+
+do_cleanup() {
+  need_pod
+  L=$(pt_list)
+  G=$(kx "$BIN/kafka-consumer-groups.sh" --bootstrap-server "$BOOT" --list 2>/dev/null | grep '^kpt-')
+  say "MUTATING cleanup:"
+  say "  ${SUFFIX} topics to delete : $(printf '%s\n' "$L" | grep -c .)"
+  say "  kpt-* groups to delete: $(printf '%s\n' "$G" | grep -c .)"
+  say "  only names ending ${SUFFIX} and groups starting kpt- are touched"
+  ask "Delete them?" || { say "cancelled"; return; }
+  for t in $L; do
+    case "$t" in *"$SUFFIX") kx "$BIN/kafka-topics.sh" --bootstrap-server "$BOOT" --delete --topic "$t" >/dev/null 2>&1 && say "  deleted $t";; esac
+  done
+  for g in $G; do
+    case "$g" in kpt-*) kx "$BIN/kafka-consumer-groups.sh" --bootstrap-server "$BOOT" --delete --group "$g" >/dev/null 2>&1 && say "  deleted group $g";; esac
+  done
+  if ask "Also delete client pod $POD?"; then
+    oc delete pod "$POD" -n "$NS"
+  fi
+}
+
+case "$1" in
+  check)   do_check ;;
+  pod)     do_pod ;;
+  topics)  do_topics ;;
+  payload) do_payload ;;
+  status)  do_status ;;
+  cleanup) do_cleanup ;;
+  --version) say "kpt-setup.sh $KPT_SETUP_VERSION" ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac
