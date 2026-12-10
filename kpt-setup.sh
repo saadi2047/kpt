@@ -6,7 +6,7 @@
 #   ./kpt-setup.sh payload   copy-in  : build text payload files inside kpt-client
 #   ./kpt-setup.sh status    read-only: client pod, -pt topics, kpt-* groups
 #   ./kpt-setup.sh cleanup   MUTATING : delete -pt topics, kpt-* groups, client pod
-KPT_SETUP_VERSION="2026-12-10.3"
+KPT_SETUP_VERSION="2026-12-10.4"
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$DIR/kpt.conf" ] || { echo "ERROR: kpt.conf not found in $DIR"; exit 1; }
@@ -62,10 +62,15 @@ do_pod() {
   IMG=$(oc get pod -n "$NS" -l "$BRK_SEL" -o jsonpath='{.items[0].spec.containers[?(@.name=="kafka")].image}')
   PSEC=$(oc get pod -n "$NS" -l "$BRK_SEL" -o jsonpath='{.items[0].spec.imagePullSecrets[*].name}')
   [ -n "$IMG" ] || die "could not read broker image"
+  IMGWHY="same image as the brokers"
+  if [ -n "${CLIENT_IMAGE:-}" ]; then
+    IMG="$CLIENT_IMAGE"
+    IMGWHY="CLIENT_IMAGE from kpt.conf"
+  fi
   KN=$(kafka_nodes)
   NODE="${CLIENT_NODE:-}"
   WHY="set by CLIENT_NODE in kpt.conf"
-  if [ -z "$NODE" ]; then
+  if [ -z "$NODE" ] && [ -z "${CLIENT_IMAGE:-}" ]; then
     WHY="non-Kafka node that already has this image cached"
     # a non-Kafka node where a pod already runs the broker image (e.g. cruise-control) -> image is cached there
     NODE=$(oc get pod -n "$NS" -o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{.spec.containers[*].image}{"\n"}{end}' \
@@ -73,12 +78,13 @@ do_pod() {
   fi
   say "MUTATING (temporary test pod, live - not via GitLab):"
   say "  pod      : $POD in $NS"
-  say "  image    : $IMG  (imagePullPolicy IfNotPresent)"
+  say "  image    : $IMG"
+  say "             ($IMGWHY, imagePullPolicy IfNotPresent)"
   if [ -n "$NODE" ]; then
     say "  placement: pinned to $NODE ($WHY)"
   else
     say "  placement: any node WITHOUT label workload-type=kafka"
-    say "  WARNING  : no non-Kafka node found with this image cached - the pull may fail (set CLIENT_NODE in kpt.conf)"
+    [ -z "${CLIENT_IMAGE:-}" ] && say "  WARNING  : no non-Kafka node found with this image cached - the pull may fail (set CLIENT_IMAGE or CLIENT_NODE in kpt.conf)"
   fi
   say "  resources: request 2 cpu / 12Gi, limit 12 cpu / 24Gi"
   ask "Create $POD?" || { say "cancelled"; return; }
