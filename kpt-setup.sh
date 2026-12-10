@@ -6,7 +6,7 @@
 #   ./kpt-setup.sh payload   copy-in  : build text payload files inside kpt-client
 #   ./kpt-setup.sh status    read-only: client pod, -pt topics, kpt-* groups
 #   ./kpt-setup.sh cleanup   MUTATING : delete -pt topics, kpt-* groups, client pod
-KPT_SETUP_VERSION="2026-12-10.2"
+KPT_SETUP_VERSION="2026-12-10.3"
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$DIR/kpt.conf" ] || { echo "ERROR: kpt.conf not found in $DIR"; exit 1; }
@@ -53,15 +53,47 @@ do_check() {
 
 do_pod() {
   if pod_ok; then say "$POD already Running"; return; fi
+  if oc get pod "$POD" -n "$NS" >/dev/null 2>&1; then
+    say "existing $POD is not Running:"
+    oc get pod "$POD" -n "$NS" -o wide
+    ask "MUTATING: delete it and create again?" || { say "cancelled"; return; }
+    oc delete pod "$POD" -n "$NS" --wait=true || die "delete failed"
+  fi
   IMG=$(oc get pod -n "$NS" -l "$BRK_SEL" -o jsonpath='{.items[0].spec.containers[?(@.name=="kafka")].image}')
   PSEC=$(oc get pod -n "$NS" -l "$BRK_SEL" -o jsonpath='{.items[0].spec.imagePullSecrets[*].name}')
   [ -n "$IMG" ] || die "could not read broker image"
+  KN=$(kafka_nodes)
+  NODE="${CLIENT_NODE:-}"
+  WHY="set by CLIENT_NODE in kpt.conf"
+  if [ -z "$NODE" ]; then
+    WHY="non-Kafka node that already has this image cached"
+    # a non-Kafka node where a pod already runs the broker image (e.g. cruise-control) -> image is cached there
+    NODE=$(oc get pod -n "$NS" -o jsonpath='{range .items[*]}{.spec.nodeName}{" "}{.spec.containers[*].image}{"\n"}{end}' \
+           | awk -v img="$IMG" 'index($0, img) {print $1}' | sort -u | grep -v -x -F "$KN" | head -n 1)
+  fi
   say "MUTATING (temporary test pod, live - not via GitLab):"
   say "  pod      : $POD in $NS"
-  say "  image    : $IMG"
-  say "  placement: any node WITHOUT label workload-type=kafka (keeps client CPU off brokers)"
+  say "  image    : $IMG  (imagePullPolicy IfNotPresent)"
+  if [ -n "$NODE" ]; then
+    say "  placement: pinned to $NODE ($WHY)"
+  else
+    say "  placement: any node WITHOUT label workload-type=kafka"
+    say "  WARNING  : no non-Kafka node found with this image cached - the pull may fail (set CLIENT_NODE in kpt.conf)"
+  fi
   say "  resources: request 2 cpu / 12Gi, limit 12 cpu / 24Gi"
   ask "Create $POD?" || { say "cancelled"; return; }
+  if [ -n "$NODE" ]; then
+    PLACE="  nodeName: $NODE"
+  else
+    PLACE="  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: workload-type
+            operator: NotIn
+            values: [\"kafka\"]"
+  fi
   PS=""
   for s in $PSEC; do PS="$PS
   - name: $s"; done
@@ -79,17 +111,11 @@ metadata:
 spec:
   restartPolicy: Never
 $PS
-  affinity:
-    nodeAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        nodeSelectorTerms:
-        - matchExpressions:
-          - key: workload-type
-            operator: NotIn
-            values: ["kafka"]
+$PLACE
   containers:
   - name: client
     image: $IMG
+    imagePullPolicy: IfNotPresent
     command: ["sleep", "infinity"]
     resources:
       requests: {cpu: "2", memory: "12Gi"}
