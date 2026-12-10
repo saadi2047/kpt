@@ -273,8 +273,8 @@ echo "##END"
         }
         brokers = self.last.get("brokers", [])
         knodes = self.last.get("knodes", [])
-        if knodes:
-            jobs["top_nodes"] = ["oc", "adm", "top", "node"] + knodes + ["--no-headers"]
+        for n in knodes:
+            jobs["tn:" + n] = ["oc", "adm", "top", "node", n, "--no-headers"]
         for b in brokers:
             jobs["b:" + b] = ["oc", "exec", "-n", self.ns, b, "-c", "kafka", "--", "bash", "-c", self.broker_script()]
         res = {}
@@ -467,7 +467,7 @@ echo "##END"
 
         # top nodes (+ kafka share)
         nodes = {}
-        for line in res.get("top_nodes", (1, "", ""))[1].splitlines():
+        for line in "\n".join(v[1] for k, v in res.items() if k.startswith("tn:")).splitlines():
             p = line.split()
             if len(p) >= 5:
                 nodes[p[0]] = (cpu_m(p[1]), fnum(p[2].rstrip("%")), mem_mi(p[3]), fnum(p[4].rstrip("%")))

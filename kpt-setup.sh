@@ -38,8 +38,7 @@ do_check() {
   done
   say ""
   say "== kafka nodes =="
-  # shellcheck disable=SC2046
-  oc adm top node $(kafka_nodes)
+  for n in $(kafka_nodes); do oc adm top node "$n" --no-headers; done
   say ""
   say "== topics.csv =="
   grep -v '^#' "$CSV" | awk -F, 'NF>=4 {n++; m+=$3; b+=$3*$4} END {printf "%d topics, base %d msg/s, %.2f MB/s\n", n, m, b/1024}'
