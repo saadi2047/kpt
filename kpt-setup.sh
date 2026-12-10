@@ -1,12 +1,13 @@
 #!/bin/bash
 # kpt-setup.sh - Kafka PT setup / cleanup for perf-kafka
 #   ./kpt-setup.sh check     read-only: brokers, disks, nodes, existing -pt topics
+#   ./kpt-setup.sh pullsecret MUTATING: podman login to the CLIENT_IMAGE registry -> pull secret CLIENT_PULL_SECRET
 #   ./kpt-setup.sh pod       MUTATING : create test client pod kpt-client
 #   ./kpt-setup.sh topics    MUTATING : create <topic>-pt (3 partitions, RF 3, minISR 2)
 #   ./kpt-setup.sh payload   copy-in  : build text payload files inside kpt-client
 #   ./kpt-setup.sh status    read-only: client pod, -pt topics, kpt-* groups
 #   ./kpt-setup.sh cleanup   MUTATING : delete -pt topics, kpt-* groups, client pod
-KPT_SETUP_VERSION="2026-12-10.4"
+KPT_SETUP_VERSION="2026-12-10.6"
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$DIR/kpt.conf" ] || { echo "ERROR: kpt.conf not found in $DIR"; exit 1; }
@@ -61,6 +62,10 @@ do_pod() {
   fi
   IMG=$(oc get pod -n "$NS" -l "$BRK_SEL" -o jsonpath='{.items[0].spec.containers[?(@.name=="kafka")].image}')
   PSEC=$(oc get pod -n "$NS" -l "$BRK_SEL" -o jsonpath='{.items[0].spec.imagePullSecrets[*].name}')
+  if [ -n "${CLIENT_PULL_SECRET:-}" ]; then
+    oc get secret "$CLIENT_PULL_SECRET" -n "$NS" >/dev/null 2>&1 || die "pull secret $CLIENT_PULL_SECRET not found in $NS"
+    PSEC="$PSEC $CLIENT_PULL_SECRET"
+  fi
   [ -n "$IMG" ] || die "could not read broker image"
   IMGWHY="same image as the brokers"
   if [ -n "${CLIENT_IMAGE:-}" ]; then
@@ -86,6 +91,7 @@ do_pod() {
     say "  placement: any node WITHOUT label workload-type=kafka"
     [ -z "${CLIENT_IMAGE:-}" ] && say "  WARNING  : no non-Kafka node found with this image cached - the pull may fail (set CLIENT_IMAGE or CLIENT_NODE in kpt.conf)"
   fi
+  say "  pull secrets: ${PSEC:-none}"
   say "  resources: request 2 cpu / 12Gi, limit 12 cpu / 24Gi"
   ask "Create $POD?" || { say "cancelled"; return; }
   if [ -n "$NODE" ]; then
@@ -136,6 +142,33 @@ EOF
   oc wait pod/"$POD" -n "$NS" --for=condition=Ready --timeout=180s || die "$POD not Ready - check: oc describe pod $POD -n $NS"
   oc get pod "$POD" -n "$NS" -o wide
   kx bash -c "test -x $BIN/kafka-producer-perf-test.sh" && say "kafka tools found in $BIN" || say "WARNING: $BIN/kafka-producer-perf-test.sh not found in image"
+}
+
+do_pullsecret() {
+  [ -n "${CLIENT_IMAGE:-}" ] || die "set CLIENT_IMAGE in kpt.conf first"
+  [ -n "${CLIENT_PULL_SECRET:-}" ] || die "set CLIENT_PULL_SECRET in kpt.conf first"
+  command -v podman >/dev/null || die "podman not found on bastion"
+  REG="${CLIENT_IMAGE%%/*}"
+  AF="$DIR/.kpt-auth.json"
+  say "registry : $REG"
+  say "secret   : $CLIENT_PULL_SECRET in $NS (type kubernetes.io/dockerconfigjson)"
+  if oc get secret "$CLIENT_PULL_SECRET" -n "$NS" >/dev/null 2>&1; then
+    say "secret $CLIENT_PULL_SECRET already exists in $NS"
+    ask "MUTATING: delete and create it again?" || { say "kept existing secret"; return; }
+    oc delete secret "$CLIENT_PULL_SECRET" -n "$NS" || die "delete failed"
+  fi
+  say "podman login (same as your usual pull, --tls-verify=false; login saved only to a temp file):"
+  rm -f "$AF"
+  ( umask 077; podman login --authfile "$AF" --tls-verify=false "$REG" ) || { rm -f "$AF"; die "podman login failed"; }
+  [ -s "$AF" ] || die "login file not written"
+  if ask "MUTATING: create secret $CLIENT_PULL_SECRET in $NS from this login?"; then
+    oc create secret generic "$CLIENT_PULL_SECRET" -n "$NS" --from-file=.dockerconfigjson="$AF" \
+      --type=kubernetes.io/dockerconfigjson || { rm -f "$AF"; die "create secret failed"; }
+  else
+    say "cancelled"
+  fi
+  rm -f "$AF"
+  say "temp login file removed"
 }
 
 do_topics() {
@@ -233,15 +266,21 @@ do_cleanup() {
   if ask "Also delete client pod $POD?"; then
     oc delete pod "$POD" -n "$NS"
   fi
+  if [ -n "${CLIENT_PULL_SECRET:-}" ] && oc get secret "$CLIENT_PULL_SECRET" -n "$NS" >/dev/null 2>&1; then
+    if ask "Also delete pull secret $CLIENT_PULL_SECRET (holds your registry login)?"; then
+      oc delete secret "$CLIENT_PULL_SECRET" -n "$NS"
+    fi
+  fi
 }
 
 case "$1" in
   check)   do_check ;;
+  pullsecret) do_pullsecret ;;
   pod)     do_pod ;;
   topics)  do_topics ;;
   payload) do_payload ;;
   status)  do_status ;;
   cleanup) do_cleanup ;;
   --version) say "kpt-setup.sh $KPT_SETUP_VERSION" ;;
-  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac
