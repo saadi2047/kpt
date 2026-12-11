@@ -48,3 +48,7 @@ cd /home/osuser/saadi/M/Muzzammil/All/kafka-pt
 chmod +x kpt-setup.sh
 grep -E 'CLIENT_NODE|CLIENT_CPU_LIMIT' kpt.conf
 
+
+
+
+for p in $(oc get pod -n perf-kafka -l strimzi.io/cluster=perf-kafka-cluster,strimzi.io/broker-role=true -o name); do echo $p; oc exec -n perf-kafka $p -c kafka -- grep -E '^(anon|active_file|file) ' /sys/fs/cgroup/memory.stat; done
