@@ -13,3 +13,7 @@ python3 kpt-monitor.py 2>&1 | head -1; grep -m1 VERSION kpt-report.py
 
 oc exec -n perf-kafka perf-kafka-cluster-broker-0 -c kafka -- grep -E '^(anon|file|active_file) ' /sys/fs/cgroup/memory.stat
 
+
+oc adm top node zookeeper3.preprod.epay.sbi
+oc get pods -A -o wide --field-selector spec.nodeName=zookeeper3.preprod.epay.sbi
+
