@@ -9,7 +9,7 @@ import sys
 import time
 from collections import OrderedDict, defaultdict
 
-VERSION = "2026-12-10.2"
+VERSION = "2026-12-10.4"
 COLORS = ["#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed", "#0891b2", "#db2777", "#4b5563"]
 
 
@@ -151,6 +151,17 @@ def main():
         return 1
     rd = os.path.abspath(sys.argv[1])
     env = load_env(os.path.join(rd, "run.env"))
+    conf_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kpt.conf")
+    conf = load_env(conf_p) if os.path.exists(conf_p) else {}
+    author = conf.get("REPORT_AUTHOR", "Saadi M Muzzammil")
+    role = conf.get("REPORT_ROLE", "Sr. Kafka Administrator")
+    # step start/end times from the pod's events.log
+    ev_start, ev_end = {}, {}
+    if os.path.exists(os.path.join(rd, "events.log")):
+        for line in open(os.path.join(rd, "events.log")):
+            x = line.split()
+            if len(x) >= 3 and x[0].isdigit() and x[1] in ("STEP_START", "STEP_END") and x[2].isdigit():
+                (ev_start if x[1] == "STEP_START" else ev_end)[int(x[2])] = int(x[0])
     sfx, tag = env["SUFFIX"], env["TAG"]
     nstep, mins = int(env["NSTEP"]), int(env["MINS"])
     eff = [int(x) for x in env["EFF_RATES"].split()]
@@ -167,6 +178,10 @@ def main():
     S_pods, S_nodes, S_disk = rcsv(rd, "samples_pods.csv"), rcsv(rd, "samples_nodes.csv"), rcsv(rd, "samples_disk.csv")
     S_brk, S_top, S_grp = rcsv(rd, "samples_broker.csv"), rcsv(rd, "samples_topics.csv"), rcsv(rd, "samples_groups.csv")
     PF = rcsv(rd, "producers_final.csv")
+    prod_per_cat = OrderedDict()
+    for r in rcsv(rd, "plan.csv"):
+        if r["step"] == "1":
+            prod_per_cat.setdefault(r["category"], r.get("producers") or "1")
     NI = rcsv(rd, "nodes_info.csv")
     alloc_cpu = sum(fl(r["alloc_cpu_m"]) or 0 for r in NI) / 1000.0 or None
     alloc_mem = sum(fl(r["alloc_mem_mi"]) or 0 for r in NI) / 1024.0 or None
@@ -204,6 +219,21 @@ def main():
                         if any(fl(r["offset_msg_s"]) is not None for r in rs) else None)
         st["ach"] = avg(prod_ts.values())
         st["ach_mb"] = avg(prod_mb.values())
+        st["ach_src"] = "15 s samples"
+        o0 = read_offsets(rd, "offsets_start.txt" if s == 1 else "offsets_step_%d.txt" % (s - 1))
+        o1 = read_offsets(rd, "offsets_step_%d.txt" % s)
+        if not o1 and s == nstep:
+            o1 = read_offsets(rd, "offsets_end.txt")
+        dur = (ev_end[s] - ev_start[s]) if (s in ev_start and s in ev_end) else None
+        if o0 and o1 and dur and dur > 0:
+            msgs = byts = 0.0
+            for t in plan[s]:
+                d = sum(o1.get(t, {}).get(p, 0) - o0.get(t, {}).get(p, 0) for p in o1.get(t, {}))
+                msgs += d
+                byts += d * size_of.get(t, 0) * 1024.0
+            st["written"], st["dur"] = msgs, dur
+            st["ach"], st["ach_mb"] = msgs / dur, byts / dur / 1048576.0
+            st["ach_src"] = "written to Kafka (offsets) / step time"
         bk = steady(in_step(S_brk, s))
         st["b_in"] = avg(by_ts(bk, lambda rs: sum(fl(r["msg_in_s"]) or 0 for r in rs)).values()) if bk else None
         st["b_mbin"] = avg(by_ts(bk, lambda rs: sum(fl(r["mb_in_s"]) or 0 for r in rs)).values()) if bk else None
@@ -294,12 +324,13 @@ def main():
             status = "OK-PARTIAL"
         else:
             status = "CHECK"
-        trow.append((cat_of[t], t, planned, sent, produced, consumed, peak(lat), grp_of.get(t, "-"), status))
+        npr = max([int(fl(r.get("producers")) or 1) for r in PF if r["topic"] == t] or [1])
+        trow.append((cat_of[t], t, planned, sent, produced, consumed, peak(lat), grp_of.get(t, "-"), status, npr))
         tot["planned"] += planned
         tot["sent"] += sent
         tot["produced"] += produced or 0
         tot["consumed"] += consumed or 0
-    n_ok = sum(1 for r in trow if r[-1] in ("OK", "OK-PARTIAL"))
+    n_ok = sum(1 for r in trow if r[8] in ("OK", "OK-PARTIAL"))
 
     # ------------------------------------------------------------ summary csv
     with open(os.path.join(rd, "summary_steps.csv"), "w", newline="") as fo:
@@ -351,8 +382,9 @@ def main():
     charts.append(svg_chart("Broker disk used (GB, data-0 + data-1)", ser, "GB", marks))
     ser = []
     for b in sorted(set(r["broker"] for r in S_brk)):
-        ser.append((b.replace(env["CLUSTER"] + "-", ""), [(xm(r["ts"]), fl(r["produce_p99_ms"])) for r in S_brk if r["broker"] == b]))
-    charts.append(svg_chart("Broker Produce request time p99 (ms, broker side)", ser, "ms", marks))
+        ser.append((b.replace(env["CLUSTER"] + "-", ""), [(xm(r["ts"]), fl(r["produce_p99_ms"])) for r in S_brk
+                                                         if r["broker"] == b and r["phase"] in ("RUNNING", "DRAIN", "DRAIN-STOP")]))
+    charts.append(svg_chart("Broker Produce request time p99 (ms, broker side, load phase only)", ser, "ms", marks))
     charts.append(svg_chart("Consumer lag (messages, all kpt groups)", [("lag", [(xm(t), v) for t, v in lag_s.items()])], "messages", marks))
 
     # ------------------------------------------------------------ html
@@ -366,6 +398,7 @@ def main():
       ".check{color:#b91c1c;font-weight:600}.box{background:#f9fafb;border:1px solid #e5e7eb;padding:10px 14px;margin:8px 0}"
       ".chart{margin:10px 0 18px 0;max-width:940px}.kpi{display:inline-block;margin:4px 18px 4px 0}.kpi b{font-size:18px}</style></head><body>")
     a("<h1>Kafka Performance Test - %s</h1>" % esc(env["RUN"]))
+    a("<p style='margin:6px 0 2px 0'>Prepared by: <b>%s</b>, %s</p>" % (esc(author), esc(role)))
     a("<p class='muted'>Internal | perf-kafka / %s | generated %s | kpt-report %s | run end: %s</p>" % (
         esc(env["CLUSTER"]), time.strftime("%d-%b-%Y %H:%M"), VERSION, esc(done)))
 
@@ -374,7 +407,8 @@ def main():
             ("Requested msg/s", env["RATES"]), ("Effective msg/s (after per-topic rounding)", env["EFF_RATES"]),
             ("Base profile", "%s msg/s = 300 TPS (sheet)" % env["BASE"]), ("Topics", "%d (suffix %s)" % (len(cat_of), sfx)),
             ("Partitions / RF / min.insync", "%s / %s / %s" % (env["PARTS"], env["RF"], env["MINISR"])),
-            ("Producer", "kafka-producer-perf-test, acks=all, text payload (notification/OTP topics: text + numbers)"),
+            ("Producer", "kafka-producer-perf-test, acks=all %s, text payload (notification/OTP topics: text + numbers)" % env.get("PRODUCER_PROPS", "")),
+            ("Producer processes", "; ".join("%s: %s per topic" % (c, n) for c, n in prod_per_cat.items()) or "1 per topic"),
             ("Consumers", "%d groups (one per category), 3 consumers each, one per partition" % len(cats)),
             ("Kafka nodes allocatable", "%s cores, %s GiB" % (f(alloc_cpu, 1), f(alloc_mem, 1)))]
     for k, v in rows:
@@ -388,6 +422,8 @@ def main():
         a("<div class='box'><b>Step %d - target %s msg/s (%s MB/s)</b> &nbsp; <span class='%s'>%s</span> %s<br>" % (
             st["step"], f(st["eff"], 0), f(st["eff_mb"], 2), cls, st["verdict"],
             ("<span class='muted'>(" + esc("; ".join(st["reasons"])) + ")</span>") if st["reasons"] else ""))
+        if st.get("written") is not None:
+            a("Messages written to Kafka in this step: <b>%s</b> in %s s.<br>" % (f(st["written"], 0), f(st["dur"], 0)))
         a("At <b>%s msg/s</b> (%s MB/s) received on Kafka, the 3 brokers + 3 controllers used <b>%s cores</b> on average (peak %s) = %s of %s allocatable cores, "
           "<b>%s GiB</b> memory (peak %s), and storage grew <b>%s GB per broker per hour</b> (every broker holds one full copy, RF=3)." % (
               f(st["ach"], 0), f(st["ach_mb"], 2), f(st["cpu_avg"], 2), f(st["cpu_peak"], 2), f(pct, 1, "%"), f(alloc_cpu, 1),
@@ -437,18 +473,19 @@ def main():
         a("<p class='check'>Run was stopped before the plan finished (%s). OK-PARTIAL = everything written was consumed, but fewer than planned were sent.</p>" % esc(done))
     a("<p>%d of %d topics OK. Planned %s, producer sent %s, written to Kafka (offsets) %s, consumed %s.</p>" % (
         n_ok, len(trow), f(tot["planned"], 0), f(tot["sent"], 0), f(tot["produced"], 0), f(tot["consumed"], 0)))
-    a("<table><tr><th class='l'>Category</th><th class='l'>Topic</th><th>Planned</th><th>Sent (producer)</th><th>Written (offsets)</th>"
+    a("<table><tr><th class='l'>Category</th><th class='l'>Topic</th><th>Producers</th><th>Planned</th><th>Sent (producer)</th><th>Written (offsets)</th>"
       "<th>Consumed (group)</th><th>Worst p99 ms</th><th class='l'>Group</th><th>Status</th></tr>")
     for r in trow:
-        a("<tr><td class='l'>%s</td><td class='l'>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class='l'>%s</td><td class='%s'>%s</td></tr>" % (
-            esc(r[0]), esc(r[1]), f(r[2], 0), f(r[3], 0), f(r[4], 0), f(r[5], 0), f(r[6], 0), esc(r[7]), "pass" if r[8].startswith("OK") else "check", r[8]))
+        a("<tr><td class='l'>%s</td><td class='l'>%s</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class='l'>%s</td><td class='%s'>%s</td></tr>" % (
+            esc(r[0]), esc(r[1]), r[9], f(r[2], 0), f(r[3], 0), f(r[4], 0), f(r[5], 0), f(r[6], 0), esc(r[7]), "pass" if r[8].startswith("OK") else "check", r[8]))
     a("</table>")
 
     a("<h2>7. Charts</h2>")
     for c in charts:
         a(c)
 
-    a("<h2>8. Producer latency per category and step</h2><table><tr><th>Step</th><th class='l'>Category</th><th>Topics</th><th>Sent</th>"
+    a("<h2>8. Producer latency per category and step</h2><p class='muted'>Topics with several producers: avg is weighted by messages sent; p99 and max are the worst single producer.</p>"
+      "<table><tr><th>Step</th><th class='l'>Category</th><th>Topics</th><th>Sent</th>"
       "<th>Avg ms</th><th>p99 ms (worst topic)</th><th>Max ms</th><th>Errors</th></tr>")
     for s in range(1, nstep + 1):
         for c in cats:
@@ -461,14 +498,15 @@ def main():
     a("</table>")
 
     a("<h2>9. How to read this</h2><ul>")
-    a("<li>Achieved msg/s comes from topic end offsets (what the brokers really stored), not from the producers' own count.</li>")
+    a("<li>Achieved msg/s = messages written to Kafka in the step (topic end offsets, what the brokers really stored) / step time. The 15 s live samples are only used for charts and CPU/memory averages.</li>")
     a("<li>Averages skip the first sample of each step (ramp-up). Disk growth uses the full step window.</li>")
     a("<li>Broker memory stays close to the fixed 8g heap; CPU, disk growth and latency are the load signals.</li>")
     a("<li>Kafka disks are NFS (Trident ONTAP-NAS); a rise in produce latency with flat CPU points at storage.</li>")
     a("<li>Node CPU includes app pods on the kafbroker nodes; use the Kafka columns for Kafka's own share.</li>")
     a("<li>Broker request-time percentiles are JMX histograms (recent-weighted), shown as a trend, not exact per-request values.</li>")
-    a("<li>Producer latency = time from send to broker ack with acks=all (includes replication to 2 followers).</li>")
-    a("</ul><p class='muted'>Raw data: samples_*.csv, producers_final.csv, events.log, offsets_*.txt, groups_final.txt in %s</p>" % esc(rd))
+    a("<li>Producer latency = time from send to broker ack with acks=all (includes replication to 2 followers). Producer settings and the number of producers per tx topic match epay_transaction_service (linger.ms=5, batch.size=16384, retries=3, 12 pods = HPA min).</li>")
+    a("</ul><p>Prepared by: <b>%s</b>, %s</p>" % (esc(author), esc(role)))
+    a("<p class='muted'>Raw data: samples_*.csv, producers_final.csv, events.log, offsets_*.txt, groups_final.txt in %s</p>" % esc(rd))
     a("</body></html>")
 
     out = os.path.join(rd, "report.html")

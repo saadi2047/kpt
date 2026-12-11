@@ -1,5 +1,6 @@
-# category,topic,base_msg_per_sec,size_kb
+# category,topic,base_msg_per_sec,size_kb[,producers]  producers = parallel producer processes (default 1)
 # base = 300 TPS profile (sheet "kafka PT"). Test topic = <topic>-pt
+# tx topics: 12 producers = epay_transaction_service HPA minReplicas (perf); rate is split across them
 merchant,merchant_email_notification_topic,3,1
 merchant,merchant_report_alert_topic,3,1
 merchant,merchant_report_topic,3,1
@@ -20,9 +21,9 @@ other,other_details_processing_topics,3,1
 other,process_bookingDetails_topic,3,1
 other,process_bulk_refund_topic,3,1
 report-sms,report_sms_notification_topic,3,1
-tx-email,transaction_email_notification_topic,300,10
-tx-push,transaction_push_verification_topic,300,5
-tx-sms,transaction_sms_notification_topic,300,5
+tx-email,transaction_email_notification_topic,300,10,12
+tx-push,transaction_push_verification_topic,300,5,12
+tx-sms,transaction_sms_notification_topic,300,5,12
 neft-rtgs,neft.inbound.kafka.topic,20,1
 neft-rtgs,neft.kafka.inbound.topic,20,1
 neft-rtgs,neft.kafka.outbound.topic,20,1

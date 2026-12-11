@@ -1,8 +1,8 @@
-KAFKA PT KIT - perf-kafka (SBI ePay 2.0)                         version 2026-12-10.2
+KAFKA PT KIT - perf-kafka (SBI ePay 2.0)                         version 2026-12-10.4
 ==================================================================================
 Put all files in ONE directory on the bastion, e.g. kafka-pt/
   kpt.conf        settings (namespace, cluster, suffix -pt, disk limit 70%, refresh 15s)
-  topics.csv      42 topics: category, topic, msg/s at 300 TPS, size KB  (edit only this for new topics)
+  topics.csv      42 topics: category, topic, msg/s at 300 TPS, size KB, [producers]  (edit only this for new topics)
   kpt-setup.sh    check / pod / topics / payload / status / cleanup
   kpt-run.sh      run the test (asks mode, msg/sec, duration, confirm)
   kpt-monitor.py  live screen + CSV data (started by kpt-run.sh)
@@ -24,6 +24,7 @@ kpt-run.sh asks:
   msg/sec   presets or Manual (any number). Every topic is scaled from topics.csv, same mix.
   duration  minutes (single) or minutes per step (step mode). Presets or Manual.
   then shows the plan + DISK CHECK (blocks the run if any broker would pass 70%) -> y/N
+  Enter = default at every question: single, 1340 msg/s (300 TPS), 60 min | step mode: 1x-4x of 300 TPS, 10 min per step
 
 During the run
   Ctrl+C  ->  [s] stop test + report   [d] detach (test keeps running in pod)   [c] continue
@@ -36,4 +37,9 @@ During the run
 Output: runs/kpt_<date_time>/report.html  (+ summary_steps.csv and raw samples_*.csv)
 
 Consumers: one group per category (9 groups), 3 consumers each = one per partition.
-Producers: one kafka-producer-perf-test per topic, acks=all.
+Producers: kafka-producer-perf-test, acks=all + PRODUCER_PROPS from kpt.conf (linger.ms=5 retries=3 batch.size=16384,
+  same as epay_transaction_service). tx topics use 12 producers each (transaction-service HPA min); the topic's
+  rate is split across them, total unchanged. Other topics: 1 producer. ~75 producers + 27 consumers in kpt-client.
+
+Report author is set in kpt.conf (REPORT_AUTHOR / REPORT_ROLE).
+Rebuild an old run's report with the new layout: ./kpt-run.sh --report kpt_20261210_192202

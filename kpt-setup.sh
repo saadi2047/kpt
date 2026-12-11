@@ -19,7 +19,7 @@ BRK_SEL="strimzi.io/cluster=${CLUSTER},strimzi.io/broker-role=true"
 say()  { printf '%s\n' "$*"; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 ask()  { printf '%s [y/N]: ' "$1"; read -r a; [ "$a" = "y" ] || [ "$a" = "Y" ]; }
-kx()   { oc exec -n "$NS" "$POD" -- "$@"; }
+kx()   { oc exec -n "$NS" "$POD" -c client -- "$@"; }
 pod_ok() { [ "$(oc get pod "$POD" -n "$NS" -o jsonpath='{.status.phase}' 2>/dev/null)" = "Running" ]; }
 need_pod() { pod_ok || die "client pod $POD is not Running - run: ./kpt-setup.sh pod"; }
 topics() { grep -v '^#' "$CSV" | grep -v '^ *$' | cut -d, -f2; }
@@ -232,7 +232,7 @@ PY
   [ $? -eq 0 ] || die "payload build failed"
   kx mkdir -p "$WORK"
   for f in "$TMP"/p_*.txt; do
-    oc exec -i -n "$NS" "$POD" -- sh -c "cat > $WORK/$(basename "$f")" < "$f" || die "copy failed: $f"
+    oc exec -i -n "$NS" "$POD" -c client -- sh -c "cat > $WORK/$(basename "$f")" < "$f" || die "copy failed: $f"
   done
   say "in pod:"
   kx sh -c "ls -l $WORK/p_*.txt"

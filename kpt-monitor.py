@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-VERSION = "2026-12-10.2"
+VERSION = "2026-12-10.4"
 
 # ------------------------------------------------------------------ helpers
 def run(cmd, timeout=90, inp=None):
@@ -253,7 +253,10 @@ for f in $R/cons_*.err; do
   echo "${f##*/}|$e"
 done
 echo "##OFFSETS"; $B/kafka-get-offsets.sh --bootstrap-server $BOOT --topic '.*%(sfx)s$' 2>&1
-echo "##GROUPS"; $B/kafka-consumer-groups.sh --bootstrap-server $BOOT --describe --all-groups 2>&1
+echo "##GROUPS"
+$B/kafka-consumer-groups.sh --bootstrap-server $BOOT --describe --all-groups 2>&1 | while IFS= read -r l; do
+  case "$l" in kpt-*|GROUP*|*Exception*|*ERROR*) echo "$l";; esac
+done
 echo "##END"
 ''' % {"pr": self.pr, "bin": self.bin, "boot": self.boot, "sfx": self.sfx}
 
@@ -269,7 +272,7 @@ echo "##END"
                      'jsonpath={range .items[*]}{.metadata.name}{" "}{.spec.nodeName}{" "}{.status.phase}{" "}'
                      '{.status.containerStatuses[0].restartCount}{"\\n"}{end}'],
             "top_pods": ["oc", "adm", "top", "pod", "-n", self.ns, "--no-headers"],
-            "client": ["oc", "exec", "-n", self.ns, self.pod, "--", "bash", "-c", self.client_script()],
+            "client": ["oc", "exec", "-n", self.ns, self.pod, "-c", "client", "--", "bash", "-c", self.client_script()],
         }
         brokers = self.last.get("brokers", [])
         knodes = self.last.get("knodes", [])
@@ -327,7 +330,7 @@ echo "##END"
     def sections(self, text):
         sec, cur = {}, None
         for line in text.splitlines():
-            if line.startswith("##") and line[2:].strip().isupper():
+            if line.startswith("##") and line[2:].strip().split(" ")[0].isupper():
                 cur = line[2:].strip()
                 sec[cur] = []
             elif cur:
@@ -336,14 +339,18 @@ echo "##END"
 
     PROD_RE = re.compile(r'(\d+) records sent, ([\d.]+) records/sec \(([\d.]+) MB/sec\), ([\d.]+) ms avg latency, ([\d.]+) ms max latency')
 
+    FINAL_RE = re.compile(r'([\d.]+) ms 50th, ([\d.]+) ms 95th, ([\d.]+) ms 99th, ([\d.]+) ms 99.9th')
+
     def parse_prod(self, lines):
-        out = {}   # (step, topic) -> dict
+        """one entry per (step, topic); several producers of a topic are combined:
+        sent/rate/MB summed, avg latency weighted, max/percentiles = worst producer"""
+        per = {}   # (step, topic) -> list of per-producer dicts
         for line in lines:
             parts = line.split("|", 2)
             if len(parts) < 3:
                 continue
             fn, err, last = parts
-            m = re.match(r'prod_(\d+)_(.+)\.log$', fn)
+            m = re.match(r'prod_(\d+)_(.+?)__p(\d+)\.log$', fn) or re.match(r'prod_(\d+)_(.+)\.log$', fn)
             if not m:
                 continue
             d = {"errors": int(err) if err.isdigit() else 0, "final": "50th" in last}
@@ -351,7 +358,24 @@ echo "##END"
             if mm:
                 d.update(sent=int(mm.group(1)), rate=float(mm.group(2)), mb=float(mm.group(3)),
                          avg=float(mm.group(4)), max=float(mm.group(5)))
-            out[(int(m.group(1)), m.group(2))] = d
+            q = self.FINAL_RE.search(last)
+            if q:
+                d["q"] = [float(q.group(i)) for i in range(1, 5)]
+            per.setdefault((int(m.group(1)), m.group(2)), []).append(d)
+        out = {}
+        for k, ds in per.items():
+            c = {"errors": sum(d["errors"] for d in ds), "final": all(d["final"] for d in ds), "producers": len(ds)}
+            got = [d for d in ds if "sent" in d]
+            if got:
+                wkey = "sent" if c["final"] else "rate"
+                wsum = sum(d[wkey] for d in got)
+                c.update(sent=sum(d["sent"] for d in got), rate=sum(d["rate"] for d in got), mb=sum(d["mb"] for d in got),
+                         avg=(sum(d["avg"] * d[wkey] for d in got) / wsum) if wsum else sum(d["avg"] for d in got) / len(got),
+                         max=max(d["max"] for d in got))
+            qs = [d["q"] for d in ds if "q" in d]
+            if qs:
+                c["q"] = [max(x[i] for x in qs) for i in range(4)]
+            out[k] = c
         return out
 
     def parse_offsets(self, lines):
@@ -437,8 +461,9 @@ echo "##END"
         # client section
         rc, out, err = res.get("client", (1, "", ""))
         sec = self.sections(out)
-        if "END" not in sec:
-            warn.append("client pod collection incomplete (rc=%s) %s" % (rc, err.strip()[:120]))
+        missing = [k for k in ("EVENTS", "OFFSETS", "GROUPS") if k not in sec]
+        if missing:
+            warn.append("client pod collection missing %s (rc=%s) %s" % ("/".join(missing), rc, err.strip()[:100]))
         st = self.parse_events("\n".join(sec.get("EVENTS", [])))
         phase, step = st["phase"], st["step"]
         if self.stop_reason and phase != "STOPPED":
@@ -670,7 +695,7 @@ echo "##END"
         tag = reason.split(":")[0].replace(" ", "_")
         if reason != "complete" and not self.view["st"]["stopped"]:
             # stop producers first, let consumers drain (lag 0 twice, max 60 s), then stop consumers
-            run(["oc", "exec", "-n", self.ns, self.pod, "--", "bash", self.pr + "/stop.sh", tag, "prod"], 60)
+            run(["oc", "exec", "-n", self.ns, self.pod, "-c", "client", "--", "bash", self.pr + "/stop.sh", tag, "prod"], 60)
             t_end, zero = time.time() + 60, 0
             while time.time() < t_end:
                 time.sleep(5)
@@ -685,12 +710,13 @@ echo "##END"
                 print("draining after stop: lag %d" % sum(g["lag"] for g in grows.values()))
                 if zero >= 2:
                     break
-        run(["oc", "exec", "-n", self.ns, self.pod, "--", "bash", self.pr + "/stop.sh", tag, "all"], 60)
+        run(["oc", "exec", "-n", self.ns, self.pod, "-c", "client", "--", "bash", self.pr + "/stop.sh", tag, "all"], 60)
         # final pull: events, offsets, producer finals, group describe
         scr = r'''R=%(pr)s; B=%(bin)s; BOOT=%(boot)s
 echo "##EVENTS"; cat $R/events.log 2>/dev/null
 echo "##OFFSTART"; cat $R/offsets_start.txt 2>/dev/null
 echo "##OFFEND"; cat $R/offsets_end.txt 2>/dev/null
+for f in $R/offsets_step_*.txt; do [ -f "$f" ] || continue; echo "##OFFSTEP ${f##*/}"; cat "$f"; done
 echo "##OFFNOW"; $B/kafka-get-offsets.sh --bootstrap-server $BOOT --topic '.*%(sfx)s$' 2>&1
 echo "##PROD"
 for f in $R/prod_*.log; do
@@ -702,36 +728,38 @@ for f in $R/prod_*.log; do
   done < "$f"
   echo "${f##*/}|$e|$last"
 done
-echo "##GROUPS"; $B/kafka-consumer-groups.sh --bootstrap-server $BOOT --describe --all-groups 2>&1
+echo "##GROUPS"
+$B/kafka-consumer-groups.sh --bootstrap-server $BOOT --describe --all-groups 2>&1 | while IFS= read -r l; do
+  case "$l" in kpt-*|GROUP*|*Exception*|*ERROR*) echo "$l";; esac
+done
 echo "##END"
 ''' % {"pr": self.pr, "bin": self.bin, "boot": self.boot, "sfx": self.sfx}
-        rc, out, err = run(["oc", "exec", "-n", self.ns, self.pod, "--", "bash", "-c", scr], 120)
+        rc, out, err = run(["oc", "exec", "-n", self.ns, self.pod, "-c", "client", "--", "bash", "-c", scr], 120)
         sec = self.sections(out)
         with open(os.path.join(self.rd, "events.log"), "w") as f:
             f.write("\n".join(sec.get("EVENTS", [])) + "\n")
         for k, fn in (("OFFSTART", "offsets_start.txt"), ("OFFEND", "offsets_end.txt"), ("OFFNOW", "offsets_final.txt")):
             with open(os.path.join(self.rd, fn), "w") as f:
                 f.write("\n".join(sec.get(k, [])) + "\n")
+        for k in sec:
+            if k.startswith("OFFSTEP "):
+                with open(os.path.join(self.rd, k.split(" ", 1)[1]), "w") as f:
+                    f.write("\n".join(sec[k]) + "\n")
         with open(os.path.join(self.rd, "groups_final.txt"), "w") as f:
             f.write("\n".join(l for l in sec.get("GROUPS", []) if l.startswith("GROUP") or l.split()[:1] and l.split()[0].endswith("-" + self.tag)) + "\n")
         prod = self.parse_prod(sec.get("PROD", []))
-        fr = re.compile(r'([\d.]+) ms 50th, ([\d.]+) ms 95th, ([\d.]+) ms 99th, ([\d.]+) ms 99.9th')
-        raw = {}
-        for line in sec.get("PROD", []):
-            p = line.split("|", 2)
-            if len(p) == 3:
-                raw[p[0]] = p[2]
         with open(os.path.join(self.rd, "producers_final.csv"), "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["step", "category", "topic", "planned_records", "sent", "rate", "mb_s", "avg_ms", "max_ms",
+            w.writerow(["step", "category", "topic", "producers", "planned_records", "sent", "rate", "mb_s", "avg_ms", "max_ms",
                         "p50_ms", "p95_ms", "p99_ms", "p999_ms", "errors", "finished"])
             for s in sorted(self.plan):
                 for t in sorted(self.plan[s]):
                     d = prod.get((s, t), {})
-                    mm = fr.search(raw.get("prod_%d_%s.log" % (s, t), ""))
-                    q = [mm.group(i) for i in range(1, 5)] if mm else ["", "", "", ""]
-                    w.writerow([s, self.cat_of[t], t, self.plan[s][t]["records"], d.get("sent", ""), d.get("rate", ""),
-                                d.get("mb", ""), d.get("avg", ""), d.get("max", ""), q[0], q[1], q[2], q[3],
+                    q = ["%.0f" % x for x in d["q"]] if "q" in d else ["", "", "", ""]
+                    w.writerow([s, self.cat_of[t], t, d.get("producers", self.plan[s][t].get("producers", "1")),
+                                self.plan[s][t]["records"], d.get("sent", ""), fmt(d.get("rate"), 1),
+                                fmt(d.get("mb"), 3) if "mb" in d else "", fmt(d.get("avg"), 2) if "avg" in d else "",
+                                d.get("max", ""), q[0], q[1], q[2], q[3],
                                 d.get("errors", ""), "yes" if d.get("final") else "no"])
         with open(os.path.join(self.rd, "monitor.done"), "w") as f:
             f.write("%d %s\n" % (int(time.time()), reason))
