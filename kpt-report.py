@@ -9,7 +9,7 @@ import sys
 import time
 from collections import OrderedDict, defaultdict
 
-VERSION = "2026-12-11.1"
+VERSION = "2026-12-11.2"
 COLORS = ["#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed", "#0891b2", "#db2777", "#4b5563"]
 
 
@@ -183,6 +183,39 @@ def main():
         if r["step"] == "1":
             prod_per_cat.setdefault(r["category"], r.get("producers") or "1")
     NI = rcsv(rd, "nodes_info.csv")
+    node_alloc = {r["node"]: (fl(r["alloc_cpu_m"]), fl(r["alloc_mem_mi"])) for r in NI}
+    pres, pres_note = {}, ""
+    for r in rcsv(rd, "pods_resources.csv"):
+        pres[r["pod"]] = tuple(fl(r[k_]) for k_ in ("req_cpu_m", "req_mem_mi", "lim_cpu_m", "lim_mem_mi"))
+    if not pres:
+        try:
+            import subprocess
+            out_ = subprocess.Popen(["oc", "get", "pod", "-n", env["NS"], "-o",
+                                     'jsonpath={range .items[*]}{.metadata.name}{"|"}{.spec.containers[0].resources.requests.cpu}{"|"}'
+                                     '{.spec.containers[0].resources.requests.memory}{"|"}{.spec.containers[0].resources.limits.cpu}{"|"}'
+                                     '{.spec.containers[0].resources.limits.memory}{"\\n"}{end}'],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True).communicate(timeout=30)[0]
+            def cm_(x):
+                x = (x or "").strip()
+                return None if not x else (float(x[:-1]) if x.endswith("m") else float(x) * 1000.0)
+            def mm_(x):
+                x = (x or "").strip()
+                for u_, m_ in (("Ki", 1 / 1024.0), ("Mi", 1.0), ("Gi", 1024.0), ("Ti", 1048576.0)):
+                    if x.endswith(u_):
+                        return float(x[:-2]) * m_
+                return float(x) / 1048576.0 if x else None
+            for line in out_.splitlines():
+                p_ = line.split("|")
+                if len(p_) == 5 and p_[0]:
+                    pres[p_[0]] = (cm_(p_[1]), mm_(p_[2]), cm_(p_[3]), mm_(p_[4]))
+            if pres:
+                pres_note = " Requests/limits were read when the report was built (this run did not record them)."
+        except Exception:
+            pass
+    heap_max = {}
+    for r in rcsv(rd, "samples_broker.csv"):
+        if fl(r.get("heap_max_mb")):
+            heap_max[r["broker"]] = fl(r["heap_max_mb"]) / 1024.0
     alloc_cpu = sum(fl(r["alloc_cpu_m"]) or 0 for r in NI) / 1000.0 or None
     alloc_mem = sum(fl(r["alloc_mem_mi"]) or 0 for r in NI) / 1024.0 or None
     done = open(os.path.join(rd, "monitor.done")).read().split(" ", 1)[1].strip() if os.path.exists(os.path.join(rd, "monitor.done")) else "monitor not finished"
@@ -424,48 +457,82 @@ def main():
     g2 = lambda m: None if m is None else m / 1024.0
 
     def pod_table(rows, title_rows=True):
-        """per pod avg/peak + Kafka total + all total (totals use per-sample sums)"""
+        """per pod: used (avg/peak) next to request / limit / node allocatable; totals use per-sample sums"""
         out = []
-        names = sorted(set(r["pod"] for r in rows), key=lambda n: (["broker", "controller", "client", "other"].index(
-            next((r["role"] for r in rows if r["pod"] == n), "other")) if next((r["role"] for r in rows if r["pod"] == n), "other") in ("broker", "controller", "client", "other") else 9, n))
+        order = {"broker": 0, "controller": 1, "client": 2, "other": 3}
+        roles = {}
+        for r in rows:
+            roles.setdefault(r["pod"], (r["role"], r["node"]))
+        names = sorted(roles, key=lambda n: (order.get(roles[n][0], 9), n))
+        lim = lambda v_, d_=2: "-" if v_ is None else f(v_, d_)
         for n in names:
             rs = [r for r in rows if r["pod"] == n]
-            role_ = {"client": "client: all producers + consumers"}.get(rs[0]["role"], rs[0]["role"])
-            out.append(TR([TD(esc(n), "l"), TD(esc(role_), "l"), TD(esc(rs[0]["node"].split(".")[0]), "l"),
-                           TD(f(c2(avg(fl(r["cpu_m"]) for r in rs)), 2)), TD(f(c2(peak(fl(r["cpu_m"]) for r in rs)), 2)),
-                           TD(f(g2(avg(fl(r["mem_mi"]) for r in rs)), 2)), TD(f(g2(peak(fl(r["mem_mi"]) for r in rs)), 2))]))
+            role_, node_ = roles[n]
+            na = node_alloc.get(node_, (None, None))
+            rq = pres.get(n, (None, None, None, None))
+            ca, cp = c2(avg(fl(r["cpu_m"]) for r in rs)), c2(peak(fl(r["cpu_m"]) for r in rs))
+            ma, mp = g2(avg(fl(r["mem_mi"]) for r in rs)), g2(peak(fl(r["mem_mi"]) for r in rs))
+            hm = heap_max.get(n)
+            out.append(TR([TD(esc(n), "l"), TD(esc({"client": "client: all producers + consumers"}.get(role_, role_)), "l"), TD(esc(node_.split(".")[0]), "l"),
+                           TD(f(ca, 2)), TD(f(cp, 2)), TD(lim(c2(rq[0]))), TD(lim(c2(rq[2]))), TD(f(c2(na[0]), 1)),
+                           TD(f(ca * 100.0 / c2(na[0]) if (ca is not None and na[0]) else None, 1)),
+                           TD(f(ma, 2)), TD(f(mp, 2)), TD(lim(g2(rq[1]), 1)), TD(lim(g2(rq[3]), 1)), TD(f(g2(na[1]), 1)),
+                           TD(f(ma * 100.0 / g2(na[1]) if (ma is not None and na[1]) else None, 1)),
+                           TD("-" if hm is None else f(hm, 1))]))
+        tot_c = (alloc_cpu or 0)
+        tot_m = (alloc_mem or 0)
         for label, sel in (("TOTAL Kafka (3 brokers + 3 controllers)", ("broker", "controller")),
                            ("TOTAL all pods listed", ("broker", "controller", "client", "other"))):
             rs = [r for r in rows if r["role"] in sel]
             cpu = by_ts(rs, lambda x: sum(fl(r["cpu_m"]) or 0 for r in x))
             mem = by_ts(rs, lambda x: sum(fl(r["mem_mi"]) or 0 for r in x))
-            out.append(TR([TD("<b>%s</b>" % label, "l"), TD(""), TD(""), TD("<b>%s</b>" % f(c2(avg(cpu.values())), 2)),
-                           TD("<b>%s</b>" % f(c2(peak(cpu.values())), 2)), TD("<b>%s</b>" % f(g2(avg(mem.values())), 2)),
-                           TD("<b>%s</b>" % f(g2(peak(mem.values())), 2))], "tot"))
-        return "<table>" + TH(["~Pod", "~Role", "~Node", "CPU avg cores", "CPU peak cores", "Mem avg GiB", "Mem peak GiB"]) + "".join(out) + "</table>"
+            ca, ma = c2(avg(cpu.values())), g2(avg(mem.values()))
+            out.append(TR([TD("<b>%s</b>" % label, "l"), TD(""), TD("<b>vs 3 Kafka nodes</b>", "l"),
+                           TD("<b>%s</b>" % f(ca, 2)), TD("<b>%s</b>" % f(c2(peak(cpu.values())), 2)), TD(""), TD(""),
+                           TD("<b>%s</b>" % f(tot_c, 1)), TD("<b>%s</b>" % f(ca * 100.0 / tot_c if (ca is not None and tot_c) else None, 1)),
+                           TD("<b>%s</b>" % f(ma, 2)), TD("<b>%s</b>" % f(g2(peak(mem.values())), 2)), TD(""), TD(""),
+                           TD("<b>%s</b>" % f(tot_m, 1)), TD("<b>%s</b>" % f(ma * 100.0 / tot_m if (ma is not None and tot_m) else None, 1)), TD("")], "tot"))
+        return ("<table>" + TH(["~Pod", "~Role", "~Node", "CPU used avg", "CPU used peak", "CPU request", "CPU limit", "Node CPU alloc",
+                                "CPU % of node", "Mem used avg GiB", "Mem used peak GiB", "Mem request GiB", "Mem limit GiB", "Node mem alloc GiB",
+                                "Mem % of node", "JVM heap max GiB"]) + "".join(out) + "</table>"
+                "<p class='muted'>CPU in cores. Request/limit '-' = not set: the pod has no cap and can use up to its node's allocatable. "
+                "Pods on the same node share it; Kafka nodes also run app pods.%s</p>" % pres_note)
 
     def node_table(rows):
+        """per node: allocatable, used (avg/peak), %, free, Kafka share; TOTAL for the 3 nodes"""
         out = []
+        T = defaultdict(float)
         for n in sorted(set(r["node"] for r in rows)):
             rs = [r for r in rows if r["node"] == n]
-            out.append(TR([TD(esc(n.split(".")[0]), "l"), TD(f(c2(avg(fl(r["cpu_m"]) for r in rs)), 2)), TD(f(c2(peak(fl(r["cpu_m"]) for r in rs)), 2)),
-                           TD(f(avg(fl(r["cpu_pct"]) for r in rs), 0)), TD(f(peak(fl(r["cpu_pct"]) for r in rs), 0)),
-                           TD(f(c2(avg(fl(r["kafka_cpu_m"]) for r in rs)), 2)), TD(f(g2(avg(fl(r["mem_mi"]) for r in rs)), 1)),
-                           TD(f(avg(fl(r["mem_pct"]) for r in rs), 0)), TD(f(g2(avg(fl(r["kafka_mem_mi"]) for r in rs)), 1))]))
+            na = node_alloc.get(n, (None, None))
+            ac, am = c2(na[0]), g2(na[1])
+            ca, cp = c2(avg(fl(r["cpu_m"]) for r in rs)), c2(peak(fl(r["cpu_m"]) for r in rs))
+            ma, mp = g2(avg(fl(r["mem_mi"]) for r in rs)), g2(peak(fl(r["mem_mi"]) for r in rs))
+            kc, km = c2(avg(fl(r["kafka_cpu_m"]) for r in rs)), g2(avg(fl(r["kafka_mem_mi"]) for r in rs))
+            out.append(TR([TD(esc(n.split(".")[0]), "l"), TD(f(ac, 1)), TD(f(ca, 2)), TD(f(cp, 2)),
+                           TD(f(ca * 100.0 / ac if (ca is not None and ac) else None, 0)), TD(f(cp * 100.0 / ac if (cp is not None and ac) else None, 0)),
+                           TD(f(ac - ca if (ac and ca is not None) else None, 2)), TD(f(kc, 2)),
+                           TD(f(am, 1)), TD(f(ma, 1)), TD(f(mp, 1)), TD(f(ma * 100.0 / am if (ma is not None and am) else None, 0)),
+                           TD(f(am - ma if (am and ma is not None) else None, 1)), TD(f(km, 1))]))
+            for k_, x_ in (("ac", ac), ("am", am)):
+                T[k_] += x_ or 0
         cpu = by_ts(rows, lambda x: sum(fl(r["cpu_m"]) or 0 for r in x))
-        kcpu = by_ts(rows, lambda x: sum(fl(r["kafka_cpu_m"]) or 0 for r in x))
         mem = by_ts(rows, lambda x: sum(fl(r["mem_mi"]) or 0 for r in x))
+        kcpu = by_ts(rows, lambda x: sum(fl(r["kafka_cpu_m"]) or 0 for r in x))
         kmem = by_ts(rows, lambda x: sum(fl(r["kafka_mem_mi"]) or 0 for r in x))
         ca, cp = c2(avg(cpu.values())), c2(peak(cpu.values()))
-        ma = g2(avg(mem.values()))
-        out.append(TR([TD("<b>TOTAL 3 Kafka nodes</b>", "l"), TD("<b>%s</b>" % f(ca, 2)), TD("<b>%s</b>" % f(cp, 2)),
-                       TD("<b>%s</b>" % f(ca * 100.0 / alloc_cpu if (ca is not None and alloc_cpu) else None, 0)),
-                       TD("<b>%s</b>" % f(cp * 100.0 / alloc_cpu if (cp is not None and alloc_cpu) else None, 0)),
-                       TD("<b>%s</b>" % f(c2(avg(kcpu.values())), 2)), TD("<b>%s</b>" % f(ma, 1)),
-                       TD("<b>%s</b>" % f(ma * 100.0 / alloc_mem if (ma is not None and alloc_mem) else None, 0)),
-                       TD("<b>%s</b>" % f(g2(avg(kmem.values())), 1))], "tot"))
-        return ("<table>" + TH(["~Node", "Node CPU avg cores", "Node CPU peak cores", "Node CPU avg %", "Node CPU peak %",
-                                "Kafka CPU avg cores", "Node mem avg GiB", "Node mem avg %", "Kafka mem avg GiB"]) + "".join(out) + "</table>")
+        ma, mp = g2(avg(mem.values())), g2(peak(mem.values()))
+        ac, am = T["ac"] or None, T["am"] or None
+        B = lambda x_: "<b>%s</b>" % x_
+        out.append(TR([TD(B("TOTAL 3 Kafka nodes"), "l"), TD(B(f(ac, 1))), TD(B(f(ca, 2))), TD(B(f(cp, 2))),
+                       TD(B(f(ca * 100.0 / ac if (ca is not None and ac) else None, 0))), TD(B(f(cp * 100.0 / ac if (cp is not None and ac) else None, 0))),
+                       TD(B(f(ac - ca if (ac and ca is not None) else None, 2))), TD(B(f(c2(avg(kcpu.values())), 2))),
+                       TD(B(f(am, 1))), TD(B(f(ma, 1))), TD(B(f(mp, 1))), TD(B(f(ma * 100.0 / am if (ma is not None and am) else None, 0))),
+                       TD(B(f(am - ma if (am and ma is not None) else None, 1))), TD(B(f(g2(avg(kmem.values())), 1)))], "tot"))
+        return ("<table>" + TH(["~Node", "CPU alloc cores", "CPU used avg", "CPU used peak", "CPU avg %", "CPU peak %", "CPU free avg",
+                                "Kafka CPU avg", "Mem alloc GiB", "Mem used avg GiB", "Mem used peak GiB", "Mem avg %", "Mem free avg GiB",
+                                "Kafka mem avg GiB"]) + "".join(out) + "</table>"
+                "<p class='muted'>Used = everything on the node (Kafka + app pods). Kafka = 1 broker + 1 controller per node. Free = allocatable - used.</p>")
 
     def in_win(rows, t0, t1):
         return [r for r in rows if t0 <= int(r["ts"]) <= t1]

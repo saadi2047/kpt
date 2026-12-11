@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-VERSION = "2026-12-11.1"
+VERSION = "2026-12-11.2"
 
 # ------------------------------------------------------------------ helpers
 def run(cmd, timeout=90, inp=None):
@@ -102,6 +102,21 @@ def hms(sec):
     h, r = divmod(sec, 3600)
     m, s = divmod(r, 60)
     return "%d:%02d:%02d" % (h, m, s) if h else "%02d:%02d" % (m, s)
+
+
+def fetch_pod_resources(ns):
+    """first container of every pod: requests / limits (None = not set)"""
+    rc, out, _ = run(["oc", "get", "pod", "-n", ns, "-o",
+                      'jsonpath={range .items[*]}{.metadata.name}{"|"}{.spec.containers[0].resources.requests.cpu}{"|"}'
+                      '{.spec.containers[0].resources.requests.memory}{"|"}{.spec.containers[0].resources.limits.cpu}{"|"}'
+                      '{.spec.containers[0].resources.limits.memory}{"\\n"}{end}'], 30)
+    res = {}
+    for line in out.splitlines():
+        p = line.split("|")
+        if len(p) == 5 and p[0]:
+            res[p[0]] = (cpu_m(p[1]) if p[1] else None, mem_mi(p[2]) if p[2] else None,
+                         cpu_m(p[3]) if p[3] else None, mem_mi(p[4]) if p[4] else None)
+    return res
 
 
 class CsvOut(object):
@@ -216,6 +231,7 @@ class Monitor(object):
         self.restart0 = {}
         self.warn = []
         self.nodes_alloc = {}
+        self.pres = {}            # pod -> (req_cpu_m, req_mem_mi, lim_cpu_m, lim_mem_mi)
         self.missing = set()
         self.started_epoch = None
         conf_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kpt.conf")
@@ -459,6 +475,14 @@ echo "##END"
                     w.writerow(["node", "alloc_cpu_m", "alloc_mem_mi"])
                     for k, v in sorted(self.nodes_alloc.items()):
                         w.writerow([k, v[0], v[1]])
+        if not self.pres and pods:
+            self.pres = fetch_pod_resources(self.ns)
+            if self.pres:
+                with open(os.path.join(self.rd, "pods_resources.csv"), "w", newline="") as f:
+                    w = csv.writer(f)
+                    w.writerow(["pod", "req_cpu_m", "req_mem_mi", "lim_cpu_m", "lim_mem_mi"])
+                    for k_, v_ in sorted(self.pres.items()):
+                        w.writerow([k_] + ["" if x is None else "%.0f" % x for x in v_])
         if not self.last.get("brokers"):
             self.last["first_pass"] = True
 
@@ -687,15 +711,50 @@ echo "##END"
                 parts.append("ctl-%s@%s cpu %s mem %sMi" % (n.rsplit("-", 1)[-1], short(v["pods"][n]["node"]),
                                                             fmt(None if c is None else c / 1000.0, 2), fmt(m, 0)))
             L.append(k("controllers: ", "36") + "   ".join(parts))
+        # limits + Kafka total vs the 3 nodes
+        def rl(pod):
+            r_ = self.pres.get(pod)
+            if not r_:
+                return "?"
+            q = lambda c_, m_: "%s cpu/%s mem" % ("-" if c_ is None else "%.2f" % (c_ / 1000.0), "-" if m_ is None else "%.1fGi" % (m_ / 1024.0))
+            return "req %s, lim %s" % (q(r_[0], r_[1]), q(r_[2], r_[3]))
+        bks = sorted(v["bstat"])
+        hmax = [v["bstat"][b]["heapmax"] for b in bks if v["bstat"][b]["heapmax"]]
+        if bks:
+            L.append("%s brokers %s | heap max %s GiB   controllers %s" % (
+                k("LIMITS  ", "36"), rl(bks[0]), fmt(max(hmax) / 1024.0 if hmax else None, 1), rl(ctl[0]) if ctl else "?")
+                + k("   (- = not set: pod can use up to its node)", "90"))
+        kp = [n for n, d in v["pods"].items() if d["role"] in ("broker", "controller")]
+        kc = sum((v["top"].get(n, (0, 0))[0] or 0) for n in kp) / 1000.0
+        km = sum((v["top"].get(n, (0, 0))[1] or 0) for n in kp) / 1024.0
+        ac = sum((self.nodes_alloc.get(n, (0, 0))[0] or 0) for n in v["nodes"]) / 1000.0
+        am = sum((self.nodes_alloc.get(n, (0, 0))[1] or 0) for n in v["nodes"]) / 1024.0
+        if kp:
+            L.append("%s cpu %s of %s cores (%s)   mem %s of %s GiB (%s)   = 3 brokers + 3 controllers vs 3 Kafka nodes allocatable" % (
+                k("KAFKA PODS TOTAL", "36", "1"), k("%.2f" % kc, "1"), fmt(ac, 1), lvl("%.1f%%" % (kc * 100 / ac) if ac else "-", kc * 100 / ac if ac else None, 70, 85),
+                k("%.1f" % km, "1"), fmt(am, 1), lvl("%.1f%%" % (km * 100 / am) if am else "-", km * 100 / am if am else None, 80, 90)))
         # nodes
         L.append(bar)
-        L.append(hd("%-24s %10s %7s %12s %12s %7s %12s" % ("KAFKA NODE", "CPU cores", "CPU%", "KAFKA cores", "MEM GiB", "MEM%", "KAFKA GiB"))
-                 + k("   (node = everything on it incl. app pods)", "90"))
+        L.append(hd("%-14s %18s %6s %10s %8s %20s %6s %10s %8s" % ("KAFKA NODE", "CPU used/alloc", "CPU%", "free cores", "KAFKA", "MEM used/alloc GiB", "MEM%", "free GiB", "KAFKA"))
+                 + k("  (node = everything on it incl. app pods)", "90"))
+        T = [0.0] * 6
         for nd in sorted(v["nodes"]):
             n = v["nodes"][nd]
-            L.append("%-24s %10s %s %12s %12s %s %12s" % (short(nd), fmt((n[0] or 0) / 1000.0, 2), lvl("%7s" % fmt(n[1], 0), n[1], 70, 85),
-                                                        fmt((n[4] or 0) / 1000.0, 2), fmt((n[2] or 0) / 1024.0, 1),
-                                                        lvl("%7s" % fmt(n[3], 0), n[3], 80, 90), fmt((n[5] or 0) / 1024.0, 1)))
+            alc, alm = self.nodes_alloc.get(nd, (None, None))
+            uc, um = (n[0] or 0) / 1000.0, (n[2] or 0) / 1024.0
+            ac_, am_ = (alc / 1000.0 if alc else None), (alm / 1024.0 if alm else None)
+            for i_, x_ in enumerate((uc, ac_ or 0, (n[4] or 0) / 1000.0, um, am_ or 0, (n[5] or 0) / 1024.0)):
+                T[i_] += x_
+            L.append("%-14s %18s %s %10s %8s %20s %s %10s %8s" % (
+                short(nd), "%s / %s" % (fmt(uc, 2), fmt(ac_, 1)), lvl("%6s" % fmt(n[1], 0), n[1], 70, 85), fmt(ac_ - uc if ac_ else None, 2),
+                fmt((n[4] or 0) / 1000.0, 2), "%s / %s" % (fmt(um, 1), fmt(am_, 1)), lvl("%6s" % fmt(n[3], 0), n[3], 80, 90),
+                fmt(am_ - um if am_ else None, 1), fmt((n[5] or 0) / 1024.0, 1)))
+        if v["nodes"]:
+            cp_ = T[0] * 100 / T[1] if T[1] else None
+            mp_ = T[3] * 100 / T[4] if T[4] else None
+            L.append(k("%-14s" % "TOTAL", "1") + " %18s %s %10s %8s %20s %s %10s %8s" % (
+                "%s / %s" % (fmt(T[0], 2), fmt(T[1], 1)), lvl("%6s" % fmt(cp_, 0), cp_, 70, 85), fmt(T[1] - T[0], 2), fmt(T[2], 2),
+                "%s / %s" % (fmt(T[3], 1), fmt(T[4], 1)), lvl("%6s" % fmt(mp_, 0), mp_, 80, 90), fmt(T[4] - T[3], 1), fmt(T[5], 1)))
         # disks
         L.append(bar)
         L.append(hd("%-28s %22s %22s %8s %12s %16s" % ("BROKER DISK", "data-0 used/size GB", "data-1 used/size GB", "TOTAL%", "GROWTH MB/m", "TO %d%% AT RATE" % self.disk_lim)))
