@@ -17,3 +17,34 @@ oc exec -n perf-kafka perf-kafka-cluster-broker-0 -c kafka -- grep -E '^(anon|fi
 oc adm top node zookeeper3.preprod.epay.sbi
 oc get pods -A -o wide --field-selector spec.nodeName=zookeeper3.preprod.epay.sbi
 
+
+
+cd /home/osuser/saadi/M/Muzzammil/All/kafka-pt
+chmod +x kpt-run.sh kpt-setup.sh
+./kpt-run.sh --version
+which setsid nohup pgrep
+grep -E 'BG_MONITOR|CLIENT_NODE|CLIENT_CPU_LIMIT' kpt.conf
+
+
+./kpt-setup.sh cleanup
+
+
+oc exec -n perf-kafka perf-kafka-cluster-broker-0 -c kafka -- df -h /var/lib/kafka/data-0 /var/lib/kafka/data-1
+
+./kpt-setup.sh pod
+oc get pod kpt-client -n perf-kafka -o wide
+
+./kpt-setup.sh topics
+./kpt-setup.sh payload
+./kpt-setup.sh status
+
+./kpt-run.sh
+
+
+
+
+
+cd /home/osuser/saadi/M/Muzzammil/All/kafka-pt
+chmod +x kpt-setup.sh
+grep -E 'CLIENT_NODE|CLIENT_CPU_LIMIT' kpt.conf
+
