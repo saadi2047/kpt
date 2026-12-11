@@ -9,7 +9,7 @@ import sys
 import time
 from collections import OrderedDict, defaultdict
 
-VERSION = "2026-12-10.4"
+VERSION = "2026-12-11.1"
 COLORS = ["#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed", "#0891b2", "#db2777", "#4b5563"]
 
 
@@ -269,7 +269,8 @@ def main():
                 t = list(tot.keys())
                 u0, u1, sz = tot[t[0]][0], tot[t[-1]][0], tot[t[-1]][1]
                 hrs = (t[-1] - t[0]) / 3600.0
-                st["disk"][b] = ((u1 - u0) / 1048576.0, (u1 - u0) / 1048576.0 / hrs if hrs > 0 else None, u1 * 100.0 / sz if sz else None)
+                st["disk"][b] = ((u1 - u0) / 1048576.0, (u1 - u0) / 1048576.0 / hrs if hrs > 0 else None, u1 * 100.0 / sz if sz else None,
+                                 sz / 1048576.0, u0 / 1048576.0, u1 / 1048576.0)
         grow = [v[1] for v in st["disk"].values() if v[1] is not None]
         st["gbh"] = avg(grow)
         gp = in_step(S_grp, s)
@@ -396,7 +397,7 @@ def main():
       "table{border-collapse:collapse;margin:8px 0;font-size:13px}th,td{border:1px solid #d1d5db;padding:4px 8px;text-align:right}"
       "th{background:#f3f4f6}td.l,th.l{text-align:left}.muted{color:#6b7280}.pass{color:#15803d;font-weight:600}"
       ".check{color:#b91c1c;font-weight:600}.box{background:#f9fafb;border:1px solid #e5e7eb;padding:10px 14px;margin:8px 0}"
-      ".chart{margin:10px 0 18px 0;max-width:940px}.kpi{display:inline-block;margin:4px 18px 4px 0}.kpi b{font-size:18px}</style></head><body>")
+      "tr.tot td{background:#eef2ff;border-top:2px solid #6366f1}.chart{margin:10px 0 18px 0;max-width:940px}.kpi{display:inline-block;margin:4px 18px 4px 0}.kpi b{font-size:18px}</style></head><body>")
     a("<h1>Kafka Performance Test - %s</h1>" % esc(env["RUN"]))
     a("<p style='margin:6px 0 2px 0'>Prepared by: <b>%s</b>, %s</p>" % (esc(author), esc(role)))
     a("<p class='muted'>Internal | perf-kafka / %s | generated %s | kpt-report %s | run end: %s</p>" % (
@@ -415,6 +416,73 @@ def main():
         a("<tr><th class='l'>%s</th><td class='l'>%s</td></tr>" % (esc(k), esc(v)))
     a("</table>")
 
+    # ---------------- helpers for windows / totals
+    TD = lambda v, cls="": "<td%s>%s</td>" % (" class='%s'" % cls if cls else "", v)
+    TR = lambda cells, cls="": "<tr%s>%s</tr>" % (" class='%s'" % cls if cls else "", "".join(cells))
+    TH = lambda names: "<tr>%s</tr>" % "".join("<th%s>%s</th>" % (" class='l'" if n.startswith("~") else "", esc(n.lstrip("~"))) for n in names)
+    c2 = lambda m: None if m is None else m / 1000.0
+    g2 = lambda m: None if m is None else m / 1024.0
+
+    def pod_table(rows, title_rows=True):
+        """per pod avg/peak + Kafka total + all total (totals use per-sample sums)"""
+        out = []
+        names = sorted(set(r["pod"] for r in rows), key=lambda n: (["broker", "controller", "client", "other"].index(
+            next((r["role"] for r in rows if r["pod"] == n), "other")) if next((r["role"] for r in rows if r["pod"] == n), "other") in ("broker", "controller", "client", "other") else 9, n))
+        for n in names:
+            rs = [r for r in rows if r["pod"] == n]
+            role_ = {"client": "client: all producers + consumers"}.get(rs[0]["role"], rs[0]["role"])
+            out.append(TR([TD(esc(n), "l"), TD(esc(role_), "l"), TD(esc(rs[0]["node"].split(".")[0]), "l"),
+                           TD(f(c2(avg(fl(r["cpu_m"]) for r in rs)), 2)), TD(f(c2(peak(fl(r["cpu_m"]) for r in rs)), 2)),
+                           TD(f(g2(avg(fl(r["mem_mi"]) for r in rs)), 2)), TD(f(g2(peak(fl(r["mem_mi"]) for r in rs)), 2))]))
+        for label, sel in (("TOTAL Kafka (3 brokers + 3 controllers)", ("broker", "controller")),
+                           ("TOTAL all pods listed", ("broker", "controller", "client", "other"))):
+            rs = [r for r in rows if r["role"] in sel]
+            cpu = by_ts(rs, lambda x: sum(fl(r["cpu_m"]) or 0 for r in x))
+            mem = by_ts(rs, lambda x: sum(fl(r["mem_mi"]) or 0 for r in x))
+            out.append(TR([TD("<b>%s</b>" % label, "l"), TD(""), TD(""), TD("<b>%s</b>" % f(c2(avg(cpu.values())), 2)),
+                           TD("<b>%s</b>" % f(c2(peak(cpu.values())), 2)), TD("<b>%s</b>" % f(g2(avg(mem.values())), 2)),
+                           TD("<b>%s</b>" % f(g2(peak(mem.values())), 2))], "tot"))
+        return "<table>" + TH(["~Pod", "~Role", "~Node", "CPU avg cores", "CPU peak cores", "Mem avg GiB", "Mem peak GiB"]) + "".join(out) + "</table>"
+
+    def node_table(rows):
+        out = []
+        for n in sorted(set(r["node"] for r in rows)):
+            rs = [r for r in rows if r["node"] == n]
+            out.append(TR([TD(esc(n.split(".")[0]), "l"), TD(f(c2(avg(fl(r["cpu_m"]) for r in rs)), 2)), TD(f(c2(peak(fl(r["cpu_m"]) for r in rs)), 2)),
+                           TD(f(avg(fl(r["cpu_pct"]) for r in rs), 0)), TD(f(peak(fl(r["cpu_pct"]) for r in rs), 0)),
+                           TD(f(c2(avg(fl(r["kafka_cpu_m"]) for r in rs)), 2)), TD(f(g2(avg(fl(r["mem_mi"]) for r in rs)), 1)),
+                           TD(f(avg(fl(r["mem_pct"]) for r in rs), 0)), TD(f(g2(avg(fl(r["kafka_mem_mi"]) for r in rs)), 1))]))
+        cpu = by_ts(rows, lambda x: sum(fl(r["cpu_m"]) or 0 for r in x))
+        kcpu = by_ts(rows, lambda x: sum(fl(r["kafka_cpu_m"]) or 0 for r in x))
+        mem = by_ts(rows, lambda x: sum(fl(r["mem_mi"]) or 0 for r in x))
+        kmem = by_ts(rows, lambda x: sum(fl(r["kafka_mem_mi"]) or 0 for r in x))
+        ca, cp = c2(avg(cpu.values())), c2(peak(cpu.values()))
+        ma = g2(avg(mem.values()))
+        out.append(TR([TD("<b>TOTAL 3 Kafka nodes</b>", "l"), TD("<b>%s</b>" % f(ca, 2)), TD("<b>%s</b>" % f(cp, 2)),
+                       TD("<b>%s</b>" % f(ca * 100.0 / alloc_cpu if (ca is not None and alloc_cpu) else None, 0)),
+                       TD("<b>%s</b>" % f(cp * 100.0 / alloc_cpu if (cp is not None and alloc_cpu) else None, 0)),
+                       TD("<b>%s</b>" % f(c2(avg(kcpu.values())), 2)), TD("<b>%s</b>" % f(ma, 1)),
+                       TD("<b>%s</b>" % f(ma * 100.0 / alloc_mem if (ma is not None and alloc_mem) else None, 0)),
+                       TD("<b>%s</b>" % f(g2(avg(kmem.values())), 1))], "tot"))
+        return ("<table>" + TH(["~Node", "Node CPU avg cores", "Node CPU peak cores", "Node CPU avg %", "Node CPU peak %",
+                                "Kafka CPU avg cores", "Node mem avg GiB", "Node mem avg %", "Kafka mem avg GiB"]) + "".join(out) + "</table>")
+
+    def in_win(rows, t0, t1):
+        return [r for r in rows if t0 <= int(r["ts"]) <= t1]
+
+    run_rows = lambda rows: [r for r in rows if r["phase"] == "RUNNING"]
+    start_tot = sum(sum(v.values()) for v in o_start.values()) if o_start else None
+    t_load0 = ev_start.get(1) or (min(int(r["ts"]) for r in run_rows(S_top)) if run_rows(S_top) else None)
+    t_load1 = ev_end.get(nstep) or (max(int(r["ts"]) for r in run_rows(S_top)) if run_rows(S_top) else None)
+
+    def steady_lat(cat=None, step=None):
+        """sampled producer latency after the first 2 minutes of load (5 s windows read every cycle)"""
+        rs = [r for r in run_rows(S_top) if t_load0 and int(r["ts"]) >= t_load0 + 120
+              and (cat is None or r["category"] == cat) and (step is None or r["step"] == str(step))]
+        w = [(fl(r["prod_log_msg_s"]) or 0, fl(r["prod_avg_ms"])) for r in rs if fl(r["prod_avg_ms"]) is not None]
+        ws = sum(x[0] for x in w)
+        return ((sum(a_ * b_ for a_, b_ in w) / ws) if ws else avg(b_ for _, b_ in w)), peak(fl(r["prod_max_ms"]) for r in rs)
+
     a("<h2>2. Result per step</h2>")
     for st in steps:
         cls = "pass" if st["verdict"] == "PASS" else "check"
@@ -428,76 +496,202 @@ def main():
           "<b>%s GiB</b> memory (peak %s), and storage grew <b>%s GB per broker per hour</b> (every broker holds one full copy, RF=3)." % (
               f(st["ach"], 0), f(st["ach_mb"], 2), f(st["cpu_avg"], 2), f(st["cpu_peak"], 2), f(pct, 1, "%"), f(alloc_cpu, 1),
               f(st["mem_avg"], 1), f(st["mem_peak"], 1), f(st["gbh"], 2)))
-        a("<br><span class='kpi'>produce latency avg <b>%s ms</b></span><span class='kpi'>worst topic p99 <b>%s ms</b></span>"
-          "<span class='kpi'>max consumer lag <b>%s</b></span><span class='kpi'>URP max <b>%s</b></span><span class='kpi'>errors <b>%d</b></span>"
-          "<span class='kpi muted'>samples %d</span></div>" % (
-              f(st["lat_avg"], 1), f(st["lat_p99"], 0), f(st["lag_max"], 0), f(st["urp"], 0), st["errors"], st["samples"]))
-    a("<table><tr><th>Step</th><th>Target msg/s</th><th>Achieved msg/s</th><th>MB/s in</th><th>Broker MB/s out</th>"
-      "<th>Kafka CPU avg</th><th>Kafka CPU peak</th><th>Kafka mem avg GiB</th><th>Disk GB/h per broker</th>"
-      "<th>Prod avg ms</th><th>Prod p99 ms</th><th>Broker p99 ms</th><th>Max lag</th><th>Verdict</th></tr>")
+        sl = steady_lat(step=st["step"])
+        a("<br><span class='kpi'>steady produce latency avg <b>%s ms</b> (max %s)</span><span class='kpi'>whole-step avg <b>%s ms</b></span>"
+          "<span class='kpi'>worst topic p99 <b>%s ms</b></span><span class='kpi'>max consumer lag <b>%s</b></span><span class='kpi'>URP max <b>%s</b></span>"
+          "<span class='kpi'>errors <b>%d</b></span><span class='kpi muted'>samples %d</span></div>" % (
+              f(sl[0], 1), f(sl[1], 0), f(st["lat_avg"], 1), f(st["lat_p99"], 0), f(st["lag_max"], 0), f(st["urp"], 0), st["errors"], st["samples"]))
+    a("<table>" + TH(["Step", "Target msg/s", "Written msgs", "Step time s", "Achieved msg/s", "MB/s in", "Broker MB/s out", "Kafka CPU avg",
+                      "Kafka CPU peak", "Kafka mem avg GiB", "Disk GB/h per broker", "Steady avg ms", "Prod p99 ms", "Broker p99 ms", "Max lag", "Verdict"]))
     for st in steps:
-        a("<tr><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class='%s'>%s</td></tr>" % (
-            st["step"], f(st["eff"], 0), f(st["ach"], 0), f(st["ach_mb"], 2), f(st["b_mbout"], 2), f(st["cpu_avg"], 2), f(st["cpu_peak"], 2),
-            f(st["mem_avg"], 1), f(st["gbh"], 2), f(st["lat_avg"], 1), f(st["lat_p99"], 0), f(st["bp99"], 1), f(st["lag_max"], 0),
-            "pass" if st["verdict"] == "PASS" else "check", st["verdict"]))
-    a("</table>")
+        sl = steady_lat(step=st["step"])
+        a(TR([TD(st["step"]), TD(f(st["eff"], 0)), TD(f(st.get("written"), 0)), TD(f(st.get("dur"), 0)), TD(f(st["ach"], 0)), TD(f(st["ach_mb"], 2)),
+              TD(f(st["b_mbout"], 2)), TD(f(st["cpu_avg"], 2)), TD(f(st["cpu_peak"], 2)), TD(f(st["mem_avg"], 1)), TD(f(st["gbh"], 2)),
+              TD(f(sl[0], 1)), TD(f(st["lat_p99"], 0)), TD(f(st["bp99"], 1)), TD(f(st["lag_max"], 0)),
+              TD(st["verdict"], "pass" if st["verdict"] == "PASS" else "check")]))
+    tw = sum(st.get("written") or 0 for st in steps)
+    tdur = sum(st.get("dur") or 0 for st in steps)
+    alls = "PASS" if all(st["verdict"] == "PASS" for st in steps) else "CHECK"
+    a(TR([TD("<b>TOTAL</b>"), TD(""), TD("<b>%s</b>" % f(tw, 0)), TD("<b>%s</b>" % f(tdur, 0)), TD("<b>%s</b>" % f(tw / tdur if tdur else None, 0)),
+          TD(""), TD(""), TD("<b>%s</b>" % f(avg(st["cpu_avg"] for st in steps), 2)), TD("<b>%s</b>" % f(peak(st["cpu_peak"] for st in steps), 2)),
+          TD("<b>%s</b>" % f(avg(st["mem_avg"] for st in steps), 1)), TD("<b>%s</b>" % f(avg(st["gbh"] for st in steps), 2)),
+          TD("<b>%s</b>" % f(steady_lat()[0], 1)), TD("<b>%s</b>" % f(peak(st["lat_p99"] for st in steps), 0)),
+          TD("<b>%s</b>" % f(peak(st["bp99"] for st in steps), 1)), TD("<b>%s</b>" % f(peak(st["lag_max"] for st in steps), 0)),
+          TD("<b>%s</b>" % alls, "pass" if alls == "PASS" else "check")], "tot"))
+    a("</table><p class='muted'>TOTAL: written and time are summed; achieved = total written / total time; CPU/memory/disk/latency are averages or peaks over all steps.</p>")
 
-    a("<h2>3. Kafka pods per step (CPU cores, memory GiB)</h2>")
-    for st in steps:
-        a("<h4>Step %d - %s msg/s</h4><table><tr><th class='l'>Pod</th><th class='l'>Role</th><th class='l'>Node</th>"
-          "<th>CPU avg</th><th>CPU peak</th><th>Mem avg</th><th>Mem peak</th></tr>" % (st["step"], f(st["eff"], 0)))
-        for name, v in st["pods"].items():
-            a("<tr><td class='l'>%s</td><td class='l'>%s</td><td class='l'>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-                esc(name), esc(v[0]), esc(v[1].split(".")[0]), f(None if v[2] is None else v[2] / 1000.0, 2), f(None if v[3] is None else v[3] / 1000.0, 2),
-                f(None if v[4] is None else v[4] / 1024.0, 2), f(None if v[5] is None else v[5] / 1024.0, 2)))
-        a("</table>")
+    # ---------------- 3. first minute
+    a("<h2>3. First minute of load</h2>")
+    if t_load0:
+        cand = sorted(set(int(r["ts"]) for r in run_rows(S_top) if t_load0 < int(r["ts"]) <= t_load0 + 90))
+        te = min(cand, key=lambda t: abs(t - (t_load0 + 60))) if cand else None
+        fw_top = [r for r in run_rows(S_top) if te and t_load0 <= int(r["ts"]) <= te]
+        fts = sorted(set(int(r["ts"]) for r in fw_top))
+        if fts:
+            fsec = te - t_load0
+            exact = any((r.get("end_offset_total") or "") != "" for r in fw_top)
+            if exact and start_tot is not None:
+                prod1 = sum(fl(r.get("end_offset_total")) or 0 for r in fw_top if int(r["ts"]) == te) - start_tot
+                how = "exact (topic offsets)"
+            else:
+                prod1, prev = 0.0, t_load0
+                for t in fts:
+                    prod1 += sum(fl(r["offset_msg_s"]) or 0 for r in fw_top if int(r["ts"]) == t) * (t - prev)
+                    prev = t
+                how = "approx. (offset rate x time; this run was collected before exact counters were added)"
+            gte = [r for r in S_grp if int(r["ts"]) == te]
+            cons1 = (sum(fl(r["committed"]) or 0 for r in gte) - start_tot) if (gte and start_tot is not None) else None
+            if cons1 is not None and cons1 < 0:
+                cons1 = None
+            tgt1 = eff[0] * fsec if eff else None
+            lag1 = peak(by_ts(in_win(S_grp, t_load0, te), lambda x: sum(fl(r["lag"]) or 0 for r in x)).values())
+            fl_avg = [(fl(r["prod_log_msg_s"]) or 0, fl(r["prod_avg_ms"])) for r in fw_top if fl(r["prod_avg_ms"]) is not None]
+            fws = sum(x[0] for x in fl_avg)
+            a("<p>Window: first <b>%d s</b> after the producers started (%s to %s).</p>" % (
+                fsec, time.strftime("%H:%M:%S", time.localtime(t_load0)), time.strftime("%H:%M:%S", time.localtime(te))))
+            a("<table>" + TH(["~Item", "Value"]))
+            for k_, v_ in (("Target messages (%d msg/s x %d s)" % (eff[0] if eff else 0, fsec), f(tgt1, 0)),
+                           ("Messages produced (written to Kafka) - %s" % how, f(prod1, 0)),
+                           ("Messages consumed (committed by consumer groups)", f(cons1, 0)),
+                           ("Produced msg/s in this minute", f(prod1 / fsec if fsec else None, 0)),
+                           ("Max consumer lag", f(lag1, 0)),
+                           ("Producer latency avg ms (sampled)", f((sum(x * y for x, y in fl_avg) / fws) if fws else None, 1)),
+                           ("Producer latency max ms (sampled)", f(peak(fl(r["prod_max_ms"]) for r in fw_top), 0))):
+                a(TR([TD(esc(k_), "l"), TD(v_)]))
+            a("</table><h4>Resources in the first minute</h4>")
+            a(pod_table([r for r in in_win(S_pods, t_load0, te) if r["phase"] == "RUNNING"]))
+            a(node_table([r for r in in_win(S_nodes, t_load0, te) if r["phase"] == "RUNNING"]))
+        else:
+            a("<p class='muted'>no samples in the first minute</p>")
+    else:
+        a("<p class='muted'>load start time not found</p>")
 
-    a("<h2>4. Kafka nodes per step</h2><p class='muted'>Node figures include app pods running on kafbroker nodes; the Kafka columns are broker + controller pods only.</p>")
-    a("<table><tr><th>Step</th><th class='l'>Node</th><th>Node CPU avg cores</th><th>Node CPU peak</th><th>Node CPU avg %</th><th>Node CPU peak %</th>"
-      "<th>Kafka CPU avg cores</th><th>Node mem avg %</th><th>Kafka mem avg GiB</th></tr>")
+    # ---------------- 4. pods per step
+    a("<h2>4. Kafka pods per step (CPU cores, memory GiB)</h2><p class='muted'>Averages skip the first sample of the step. Totals add the pods per sample, then take average / peak.</p>")
     for st in steps:
-        for name, v in st["nodes"].items():
-            a("<tr><td>%d</td><td class='l'>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
-                st["step"], esc(name.split(".")[0]), f(None if v[0] is None else v[0] / 1000.0, 2), f(None if v[1] is None else v[1] / 1000.0, 2),
-                f(v[2], 0), f(v[3], 0), f(None if v[4] is None else v[4] / 1000.0, 2), f(v[5], 0), f(None if v[6] is None else v[6] / 1024.0, 1)))
-    a("</table>")
+        a("<h4>Step %d - %s msg/s</h4>" % (st["step"], f(st["eff"], 0)))
+        a(pod_table(steady(in_step(S_pods, st["step"]))))
 
-    a("<h2>5. Storage per step</h2><table><tr><th>Step</th><th class='l'>Broker</th><th>Growth GB</th><th>GB per hour</th><th>Used % at step end</th></tr>")
+    # ---------------- 5. nodes per step
+    a("<h2>5. Kafka nodes per step</h2><p class='muted'>Node figures include app pods running on kafbroker nodes; the Kafka columns are broker + controller pods only. Allocatable: %s cores, %s GiB (3 nodes).</p>" % (f(alloc_cpu, 1), f(alloc_mem, 1)))
     for st in steps:
+        a("<h4>Step %d - %s msg/s</h4>" % (st["step"], f(st["eff"], 0)))
+        a(node_table(steady(in_step(S_nodes, st["step"]))))
+
+    # ---------------- 6. storage
+    a("<h2>6. Storage per step (broker data disks data-0 + data-1)</h2>")
+    a("<table>" + TH(["Step", "~Broker", "Allocated GB", "Used before GB", "Used after GB", "Available after GB", "Growth GB", "GB per hour", "Used % after"]))
+    for st in steps:
+        tot_ = [0.0] * 6
         for b, v in st["disk"].items():
-            a("<tr><td>%d</td><td class='l'>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (st["step"], esc(b), f(v[0], 2), f(v[1], 2), f(v[2], 2)))
-    a("</table><p class='muted'>Retention is 7 days; delete the %s topics after the test (./kpt-setup.sh cleanup) to free this space.</p>" % esc(sfx))
+            a(TR([TD(st["step"]), TD(esc(b), "l"), TD(f(v[3], 1)), TD(f(v[4], 2)), TD(f(v[5], 2)), TD(f(v[3] - v[5], 1)),
+                  TD(f(v[0], 2)), TD(f(v[1], 2)), TD(f(v[2], 2))]))
+            for i, x in enumerate((v[3], v[4], v[5], v[3] - v[5], v[0], v[1] or 0)):
+                tot_[i] += x
+        if st["disk"]:
+            a(TR([TD("<b>%d</b>" % st["step"]), TD("<b>TOTAL 3 brokers</b>", "l")] + [TD("<b>%s</b>" % f(x, 2 if i in (1, 2, 4, 5) else 1)) for i, x in enumerate(tot_)]
+                 + [TD("<b>%s</b>" % f(tot_[2] * 100.0 / tot_[0] if tot_[0] else None, 2))], "tot"))
+    a("</table><p class='muted'>Available = allocated - used. Each broker keeps a full copy (RF=3), so cluster storage = 3 x one broker. Retention is 7 days; "
+      "delete the %s topics after the test (./kpt-setup.sh cleanup) to free this space.</p>" % esc(sfx))
 
-    a("<h2>6. Produced vs consumed per topic (whole run)</h2>")
+    # ---------------- 7. produced vs consumed
+    a("<h2>7. Produced vs consumed per topic (whole run)</h2>")
     if stopped_run:
         a("<p class='check'>Run was stopped before the plan finished (%s). OK-PARTIAL = everything written was consumed, but fewer than planned were sent.</p>" % esc(done))
     a("<p>%d of %d topics OK. Planned %s, producer sent %s, written to Kafka (offsets) %s, consumed %s.</p>" % (
         n_ok, len(trow), f(tot["planned"], 0), f(tot["sent"], 0), f(tot["produced"], 0), f(tot["consumed"], 0)))
-    a("<table><tr><th class='l'>Category</th><th class='l'>Topic</th><th>Producers</th><th>Planned</th><th>Sent (producer)</th><th>Written (offsets)</th>"
-      "<th>Consumed (group)</th><th>Worst p99 ms</th><th class='l'>Group</th><th>Status</th></tr>")
+    a("<table>" + TH(["~Category", "~Topic", "Producers", "Planned", "Sent (producer)", "Written (offsets)", "Consumed (group)", "Data written MB", "Worst p99 ms", "~Group", "Status"]))
+    tmb = 0.0
     for r in trow:
-        a("<tr><td class='l'>%s</td><td class='l'>%s</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td class='l'>%s</td><td class='%s'>%s</td></tr>" % (
-            esc(r[0]), esc(r[1]), r[9], f(r[2], 0), f(r[3], 0), f(r[4], 0), f(r[5], 0), f(r[6], 0), esc(r[7]), "pass" if r[8].startswith("OK") else "check", r[8]))
+        mb_ = (r[4] or 0) * size_of.get(r[1], 0) / 1024.0
+        tmb += mb_
+        a(TR([TD(esc(r[0]), "l"), TD(esc(r[1]), "l"), TD(r[9]), TD(f(r[2], 0)), TD(f(r[3], 0)), TD(f(r[4], 0)), TD(f(r[5], 0)), TD(f(mb_, 1)),
+              TD(f(r[6], 0)), TD(esc(r[7]), "l"), TD(r[8], "pass" if r[8].startswith("OK") else "check")]))
+    a(TR([TD("<b>TOTAL</b>", "l"), TD("<b>%d topics</b>" % len(trow), "l"), TD("<b>%d</b>" % sum(r[9] for r in trow)), TD("<b>%s</b>" % f(tot["planned"], 0)),
+          TD("<b>%s</b>" % f(tot["sent"], 0)), TD("<b>%s</b>" % f(tot["produced"], 0)), TD("<b>%s</b>" % f(tot["consumed"], 0)), TD("<b>%s</b>" % f(tmb, 1)),
+          TD("<b>%s</b>" % f(peak(r[6] for r in trow), 0)), TD(""), TD("<b>%d / %d OK</b>" % (n_ok, len(trow)), "pass" if n_ok == len(trow) else "check")], "tot"))
     a("</table>")
 
-    a("<h2>7. Charts</h2>")
+    # ---------------- 8. latency
+    a("<h2>8. Producer latency per category and step</h2><p class='muted'>Whole-run figures come from the producer's final summary and include the start-up seconds. "
+      "Steady figures are sampled every cycle after the first 2 minutes of load. Topics with several producers: avg is weighted by messages sent; p99 and max are the worst single producer.</p>")
+    a("<table>" + TH(["Step", "~Category", "Topics", "Sent", "Whole-run avg ms", "p99 ms (worst topic)", "Max ms", "Steady avg ms", "Steady max ms", "Errors"]))
+    for s_ in range(1, nstep + 1):
+        tsent = terr = 0
+        tw_ = 0.0
+        for c in cats:
+            pf = [r for r in PF if r["step"] == str(s_) and r["category"] == c]
+            sent = sum(fl(r["sent"]) or 0 for r in pf)
+            la = (sum((fl(r["sent"]) or 0) * (fl(r["avg_ms"]) or 0) for r in pf) / sent) if sent else None
+            er = sum(int(fl(r["errors"]) or 0) for r in pf)
+            sl = steady_lat(cat=c, step=s_)
+            tsent += sent
+            terr += er
+            tw_ += (la or 0) * sent
+            a(TR([TD(s_), TD(esc(c), "l"), TD(len(pf)), TD(f(sent, 0)), TD(f(la, 1)), TD(f(peak(fl(r["p99_ms"]) for r in pf), 0)),
+                  TD(f(peak(fl(r["max_ms"]) for r in pf), 0)), TD(f(sl[0], 1)), TD(f(sl[1], 0)), TD(er)]))
+        pf = [r for r in PF if r["step"] == str(s_)]
+        sl = steady_lat(step=s_)
+        a(TR([TD("<b>%d</b>" % s_), TD("<b>TOTAL</b>", "l"), TD("<b>%d</b>" % len(pf)), TD("<b>%s</b>" % f(tsent, 0)),
+              TD("<b>%s</b>" % f(tw_ / tsent if tsent else None, 1)), TD("<b>%s</b>" % f(peak(fl(r["p99_ms"]) for r in pf), 0)),
+              TD("<b>%s</b>" % f(peak(fl(r["max_ms"]) for r in pf), 0)), TD("<b>%s</b>" % f(sl[0], 1)), TD("<b>%s</b>" % f(sl[1], 0)),
+              TD("<b>%d</b>" % terr)], "tot"))
+    a("</table>")
+
+    # ---------------- 9. charts
+    a("<h2>9. Charts</h2>")
     for c in charts:
         a(c)
 
-    a("<h2>8. Producer latency per category and step</h2><p class='muted'>Topics with several producers: avg is weighted by messages sent; p99 and max are the worst single producer.</p>"
-      "<table><tr><th>Step</th><th class='l'>Category</th><th>Topics</th><th>Sent</th>"
-      "<th>Avg ms</th><th>p99 ms (worst topic)</th><th>Max ms</th><th>Errors</th></tr>")
-    for s in range(1, nstep + 1):
-        for c in cats:
-            pf = [r for r in PF if r["step"] == str(s) and r["category"] == c]
-            sent = sum(fl(r["sent"]) or 0 for r in pf)
-            la = (sum((fl(r["sent"]) or 0) * (fl(r["avg_ms"]) or 0) for r in pf) / sent) if sent else None
-            a("<tr><td>%d</td><td class='l'>%s</td><td>%d</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d</td></tr>" % (
-                s, esc(c), len(pf), f(sent, 0), f(la, 1), f(peak(fl(r["p99_ms"]) for r in pf), 0), f(peak(fl(r["max_ms"]) for r in pf), 0),
-                sum(int(fl(r["errors"]) or 0) for r in pf)))
+    # ---------------- 10. overall summary
+    a("<h2>10. Overall summary - entire load</h2>")
+    lw = (t_load1 - t_load0) if (t_load0 and t_load1) else None
+    a("<h4>Messages</h4><table>" + TH(["~Item", "Value"]))
+    for k_, v_ in (("Load time (producers start to finish)", "%s s (%s min)" % (f(lw, 0), f(lw / 60.0 if lw else None, 1))),
+                   ("Topics / producers / consumers", "%d / %d / %d" % (len(trow), sum(r[9] for r in trow), 3 * len(cats))),
+                   ("Messages planned", f(tot["planned"], 0)), ("Messages sent (producers)", f(tot["sent"], 0)),
+                   ("Messages written to Kafka (offsets)", f(tot["produced"], 0)), ("Messages consumed", f(tot["consumed"], 0)),
+                   ("Produced = consumed", "%d of %d topics" % (n_ok, len(trow))), ("Data written (one copy)", "%s MB" % f(tmb, 1)),
+                   ("Data stored on brokers (RF=3)", "%s MB" % f(tmb * 3, 1)),
+                   ("Average rate", "%s msg/s, %s MB/s" % (f(tot["produced"] / lw if lw else None, 0), f(tmb / lw if lw else None, 2))),
+                   ("Producer errors", str(sum(st["errors"] for st in steps))), ("Under-replicated partitions (max)", f(peak(st["urp"] for st in steps), 0))):
+        a(TR([TD(esc(k_), "l"), TD(v_)]))
+    a("</table>")
+    a("<h4>Resource use over the entire load (all load samples)</h4>")
+    a(pod_table(run_rows(S_pods)))
+    a(node_table(run_rows(S_nodes)))
+    a("<h4>Storage over the entire load</h4><table>" + TH(["~Broker", "Allocated GB", "Used at start GB", "Used at end GB", "Available at end GB", "Growth GB",
+                                                          "GB per hour", "GB per day at this rate", "Days to 70% at this rate"]))
+    dsk = run_rows(S_disk)
+    ttot = [0.0] * 6
+    for b in sorted(set(r["broker"] for r in dsk)):
+        tt = by_ts([r for r in dsk if r["broker"] == b], lambda x: (sum(fl(r["used_kb"]) or 0 for r in x) / 1048576.0, sum(fl(r["size_kb"]) or 0 for r in x) / 1048576.0))
+        ks = list(tt.keys())
+        if len(ks) < 2:
+            continue
+        u0_, u1_, sz_ = tt[ks[0]][0], tt[ks[-1]][0], tt[ks[-1]][1]
+        hrs_ = (ks[-1] - ks[0]) / 3600.0
+        gh = (u1_ - u0_) / hrs_ if hrs_ > 0 else None
+        days = ((0.7 * sz_ - u1_) / (gh * 24)) if gh else None
+        a(TR([TD(esc(b), "l"), TD(f(sz_, 1)), TD(f(u0_, 2)), TD(f(u1_, 2)), TD(f(sz_ - u1_, 1)), TD(f(u1_ - u0_, 2)), TD(f(gh, 2)),
+              TD(f(gh * 24 if gh else None, 1)), TD(f(days, 2))]))
+        for i, x in enumerate((sz_, u0_, u1_, sz_ - u1_, u1_ - u0_, gh or 0)):
+            ttot[i] += x
+    a(TR([TD("<b>TOTAL 3 brokers</b>", "l")] + [TD("<b>%s</b>" % f(x, 2)) for x in ttot] + [TD("<b>%s</b>" % f(ttot[5] * 24, 1)), TD("")], "tot"))
+    a("</table>")
+    sl = steady_lat()
+    a("<h4>Result</h4><table>" + TH(["~Item", "Value"]))
+    for k_, v_ in (("Kafka CPU (3 brokers + 3 controllers)", "avg %s cores, peak %s cores (%s of %s allocatable)" % (
+                        f(avg(st["cpu_avg"] for st in steps), 2), f(peak(st["cpu_peak"] for st in steps), 2),
+                        f(avg(st["cpu_avg"] for st in steps) * 100.0 / alloc_cpu if (alloc_cpu and avg(st["cpu_avg"] for st in steps) is not None) else None, 1, "%"), f(alloc_cpu, 1))),
+                   ("Kafka memory", "avg %s GiB, peak %s GiB" % (f(avg(st["mem_avg"] for st in steps), 1), f(peak(st["mem_peak"] for st in steps), 1))),
+                   ("Storage growth", "%s GB per broker per hour" % f(avg(st["gbh"] for st in steps), 2)),
+                   ("Producer latency (steady)", "avg %s ms, max %s ms" % (f(sl[0], 1), f(sl[1], 0))),
+                   ("Verdict", alls)):
+        a(TR([TD(esc(k_), "l"), TD(esc(v_), "l" if k_ != "Verdict" else ("pass" if alls == "PASS" else "check"))]))
     a("</table>")
 
-    a("<h2>9. How to read this</h2><ul>")
+    a("<h2>11. How to read this</h2><ul>")
     a("<li>Achieved msg/s = messages written to Kafka in the step (topic end offsets, what the brokers really stored) / step time. The 15 s live samples are only used for charts and CPU/memory averages.</li>")
     a("<li>Averages skip the first sample of each step (ramp-up). Disk growth uses the full step window.</li>")
     a("<li>Broker memory stays close to the fixed 8g heap; CPU, disk growth and latency are the load signals.</li>")

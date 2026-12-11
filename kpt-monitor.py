@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-VERSION = "2026-12-10.4"
+VERSION = "2026-12-11.1"
 
 # ------------------------------------------------------------------ helpers
 def run(cmd, timeout=90, inp=None):
@@ -218,6 +218,10 @@ class Monitor(object):
         self.nodes_alloc = {}
         self.missing = set()
         self.started_epoch = None
+        conf_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kpt.conf")
+        conf = load_env(conf_p) if os.path.exists(conf_p) else {}
+        self.color = (os.environ.get("NO_COLOR") is None and conf.get("COLOR", "1") != "0"
+                      and (sys.stdout.isatty() or os.environ.get("FORCE_COLOR") is not None))
         o = lambda n, h: CsvOut(os.path.join(rd, n), h)
         self.c_pods = o("samples_pods.csv", ["ts", "elapsed_s", "phase", "step", "pod", "node", "role", "cpu_m", "mem_mi", "restarts"])
         self.c_nodes = o("samples_nodes.csv", ["ts", "elapsed_s", "phase", "step", "node", "cpu_m", "cpu_pct", "mem_mi", "mem_pct", "kafka_cpu_m", "kafka_mem_mi"])
@@ -227,7 +231,7 @@ class Monitor(object):
                                               "produce_p50_ms", "produce_p99_ms", "fetch_cons_p99_ms", "fetch_foll_p99_ms",
                                               "heap_used_mb", "heap_max_mb", "gc_ms_s", "jvm_cpu_cores"])
         self.c_top = o("samples_topics.csv", ["ts", "elapsed_s", "phase", "step", "category", "topic", "target_msg_s",
-                                              "offset_msg_s", "prod_log_msg_s", "prod_log_mb_s", "prod_avg_ms", "prod_max_ms", "prod_errors"])
+                                              "offset_msg_s", "prod_log_msg_s", "prod_log_mb_s", "prod_avg_ms", "prod_max_ms", "prod_errors", "end_offset_total"])
         self.c_grp = o("samples_groups.csv", ["ts", "elapsed_s", "phase", "step", "group", "members", "committed", "lag", "consumed_s"])
 
     # -------------------------------------------------------------- collection
@@ -557,7 +561,7 @@ echo "##END"
             trows[t] = {"tgt": tgt, "orate": orate, "pr": pr}
             self.c_top.row([int(ts), int(el), phase, step, self.cat_of[t], t, fmt(tgt, 0), fmt(orate, 2),
                             fmt(pr.get("rate"), 2), fmt(pr.get("mb"), 3), fmt(pr.get("avg"), 1), fmt(pr.get("max"), 1),
-                            pr.get("errors", 0)])
+                            pr.get("errors", 0), offs.get(t, "")])
         perr = sum(d.get("errors", 0) for d in prod.values())
         if perr:
             warn.append("producer error lines in logs: %d" % perr)
@@ -581,20 +585,53 @@ echo "##END"
         return phase, grows
 
     # -------------------------------------------------------------- screen
+    # ---- colours (off with NO_COLOR=1 or COLOR="0" in kpt.conf)
+    def k(self, text, *codes):
+        if not self.color or not codes:
+            return text
+        return "\033[%sm%s\033[0m" % (";".join(codes), text)
+
+    def lvl(self, text, v, warn, bad, high_is_bad=True):
+        """green / yellow / red by threshold"""
+        if v is None:
+            return self.k(text, "90")
+        if not high_is_bad:
+            v, warn, bad = -v, -warn, -bad
+        return self.k(text, "31", "1") if v >= bad else self.k(text, "33") if v >= warn else self.k(text, "32")
+
+    BADGE = {"STARTING": ("30;43", " STARTING "), "BASELINE": ("30;43", " STARTING "), "RUNNING": ("30;42", " LOAD RUNNING "),
+             "DRAIN": ("30;46", " DRAINING "), "DRAIN-STOP": ("30;46", " DRAINING (stop) "), "STOPPING": ("97;41", " STOPPING "),
+             "STOPPED": ("97;41", " STOPPED ")}
+    BANNER = {"STARTING": ("33", "STARTING - 27 consumers joining 9 groups, producers not sending yet"),
+              "BASELINE": ("33", "STARTING - consumer groups Stable, producers starting now"),
+              "RUNNING": ("32;1", "LOAD RUNNING - producers sending at target rate, consumers reading"),
+              "DRAIN": ("36;1", "DRAINING - producers finished, waiting for consumers to read the rest (lag -> 0)"),
+              "DRAIN-STOP": ("36;1", "DRAINING - producers stopped, waiting for consumers before stopping them"),
+              "STOPPING": ("31;1", "STOPPING - test is being stopped"), "STOPPED": ("31;1", "STOPPED")}
+
     def draw(self):
         v = self.view
         st = v["st"]
+        k, lvl = self.k, self.lvl
         L = []
-        bar = "-" * 118
+        bar = k("-" * 118, "90")
+        hd = lambda t: k(t, "36", "1")
         step, phase = v["step"], v["phase"]
         now_ep = int(time.time())
         rate = self.eff[step - 1] if 0 < step <= len(self.eff) else 0
         s_el = (now_ep - st["step_start"]) if st["step_start"] else None
         tot_s = self.nstep * self.mins * 60
         done_s = ((step - 1) * self.mins * 60 + (s_el or 0)) if step else 0
-        L.append("KAFKA PT  %s   %s  step %d/%d  target %d msg/s   step %s/%s   load %s/%s   %s   cycle %d (%.0fs)" % (
-            self.env["RUN"], phase, step, self.nstep, rate, hms(s_el), hms(self.mins * 60), hms(done_s), hms(tot_s),
-            time.strftime("%H:%M:%S"), self.cycle, v["took"]))
+        bc, bt = self.BADGE.get(phase, ("97;44", " %s " % phase))
+        pct = min(100.0, done_s * 100.0 / tot_s) if tot_s else 0
+        nb = int(pct / 100.0 * 30)
+        prog = k("#" * nb, "32") + k("." * (30 - nb), "90")
+        L.append("%s %s  %s  step %d/%d  target %s msg/s   step %s/%s   load %s/%s [%s] %3.0f%%   %s  cycle %d (%.0fs)" % (
+            k("KAFKA PT", "1"), self.env["RUN"], k(bt, bc, "1"), step, self.nstep, k(str(rate), "1"), hms(s_el), hms(self.mins * 60),
+            hms(done_s), hms(tot_s), prog, pct, time.strftime("%H:%M:%S"), self.cycle, v["took"]))
+        bn = self.BANNER.get(phase)
+        if bn:
+            L.append(k(">> " + bn[1], bn[0]))
         # load summary
         tgt = sum(r["tgt"] for r in v["trows"].values())
         tgt_mb = sum(r["tgt"] * float(self.plan[step][t]["size_kb"]) / 1024.0 for t, r in v["trows"].items()
@@ -606,12 +643,15 @@ echo "##END"
         cons = sum(g["cr"] or 0 for g in v["grows"].values())
         lag = sum(g["lag"] for g in v["grows"].values())
         perr = sum(d.get("errors", 0) for d in v["prod"].values())
+        ok = (orate / tgt * 100.0) if tgt else None
         L.append(bar)
-        L.append("LOAD   target %s msg/s %s MB/s | produced %s msg/s | brokers in %s msg/s %s MB/s, out %s MB/s | consumed %s msg/s | lag %d | prod errors %d" % (
-            fmt(tgt, 0), fmt(tgt_mb, 2), fmt(orate, 0), fmt(bin_, 0), fmt(bmb, 2), fmt(bout, 2), fmt(cons, 0), lag, perr))
+        L.append("%s  target %s msg/s %s MB/s | produced %s msg/s | brokers in %s msg/s %s MB/s, out %s MB/s | consumed %s msg/s | lag %s | prod errors %s" % (
+            hd("LOAD"), k(fmt(tgt, 0), "1"), fmt(tgt_mb, 2), lvl(fmt(orate, 0), ok, 95, 80, high_is_bad=False) if tgt else fmt(orate, 0),
+            fmt(bin_, 0), fmt(bmb, 2), fmt(bout, 2), k(fmt(cons, 0), "32") if cons else fmt(cons, 0),
+            lvl(str(lag), lag, max(2000, tgt * 5), max(10000, tgt * 30)), lvl(str(perr), perr, 1, 1)))
         # producers by category
         L.append(bar)
-        L.append("%-12s %6s %10s %10s %10s %9s %9s %9s %6s" % ("CATEGORY", "TOPICS", "TARGET/s", "PRODUCED/s", "PROD-LOG/s", "MB/s", "AVG ms", "MAX ms", "ERR"))
+        L.append(hd("%-12s %6s %10s %10s %10s %9s %9s %9s %6s" % ("CATEGORY", "TOPICS", "TARGET/s", "PRODUCED/s", "PROD-LOG/s", "MB/s", "AVG ms", "MAX ms", "ERR")))
         for c in self.cats:
             ts_ = [t for t in v["trows"] if self.cat_of[t] == c]
             tg = sum(v["trows"][t]["tgt"] for t in ts_)
@@ -622,17 +662,22 @@ echo "##END"
             avg = (sum(p["avg"] for p in pl) / len(pl)) if pl else None
             mx = max(p["max"] for p in pl) if pl else None
             er = sum(v["trows"][t]["pr"].get("errors", 0) for t in ts_)
-            L.append("%-12s %6d %10s %10s %10s %9s %9s %9s %6d" % (c, len(ts_), fmt(tg, 0), fmt(orr, 1), fmt(lr, 1), fmt(mb, 2), fmt(avg, 1), fmt(mx, 0), er))
+            pc = (orr / tg * 100.0) if tg else None
+            L.append("%-12s %6d %10s %s %10s %9s %s %s %s" % (
+                c, len(ts_), fmt(tg, 0), lvl("%10s" % fmt(orr, 1), pc, 95, 80, high_is_bad=False) if tg else "%10s" % fmt(orr, 1),
+                fmt(lr, 1), fmt(mb, 2), lvl("%9s" % fmt(avg, 1), avg, 100, 1000), lvl("%9s" % fmt(mx, 0), mx, 1000, 5000),
+                lvl("%6d" % er, er, 1, 1)))
         # brokers
         L.append(bar)
-        L.append("%-28s %-11s %8s %7s %7s %6s %7s %7s %4s %5s %8s %6s %6s %8s" % (
-            "BROKER", "NODE", "MSGIN/s", "MBin/s", "MBout/s", "CPU", "PRODp99", "FETCHp99", "URP", "ISR-", "HEAP MB", "GCms/s", "POD-CPU", "POD-MEM"))
+        L.append(hd("%-28s %-11s %8s %7s %7s %6s %7s %7s %4s %5s %8s %6s %6s %8s" % (
+            "BROKER", "NODE", "MSGIN/s", "MBin/s", "MBout/s", "CPU", "PRODp99", "FETCHp99", "URP", "ISR-", "HEAP MB", "GCms/s", "POD-CPU", "POD-MEM")))
         for b in sorted(v["bstat"]):
             r = v["bstat"][b]
             c, m = v["top"].get(b, (None, None))
-            L.append("%-28s %-11s %8s %7s %7s %6s %7s %7s %4s %5s %8s %6s %6s %8s" % (
+            L.append("%-28s %-11s %8s %7s %7s %6s %s %7s %s %s %8s %6s %6s %8s" % (
                 b[-28:], short(v["pods"].get(b, {}).get("node")), fmt(r["msg_in_s"], 0), fmt(r["mb_in_s"], 2), fmt(r["mb_out_s"], 2),
-                fmt(r["cpu"], 2), fmt(r["p99"], 1), fmt(r["fc99"], 0), fmt(r["urp"], 0), fmt(r["isr_s"], 2),
+                fmt(r["cpu"], 2), lvl("%7s" % fmt(r["p99"], 1), r["p99"], 200, 1000), fmt(r["fc99"], 0),
+                lvl("%4s" % fmt(r["urp"], 0), r["urp"], 1, 1), lvl("%5s" % fmt(r["isr_s"], 2), r["isr_s"], 0.01, 0.01),
                 fmt(r["heap"], 0), fmt(r["gc"], 1), fmt(None if c is None else c / 1000.0, 2), fmt(m, 0) + "Mi"))
         ctl = sorted(n for n, d in v["pods"].items() if d["role"] == "controller")
         if ctl:
@@ -641,17 +686,19 @@ echo "##END"
                 c, m = v["top"].get(n, (None, None))
                 parts.append("ctl-%s@%s cpu %s mem %sMi" % (n.rsplit("-", 1)[-1], short(v["pods"][n]["node"]),
                                                             fmt(None if c is None else c / 1000.0, 2), fmt(m, 0)))
-            L.append("controllers: " + "   ".join(parts))
+            L.append(k("controllers: ", "36") + "   ".join(parts))
         # nodes
         L.append(bar)
-        L.append("%-24s %10s %7s %12s %12s %7s %12s   (node = everything on it incl. app pods)" % ("KAFKA NODE", "CPU cores", "CPU%", "KAFKA cores", "MEM GiB", "MEM%", "KAFKA GiB"))
+        L.append(hd("%-24s %10s %7s %12s %12s %7s %12s" % ("KAFKA NODE", "CPU cores", "CPU%", "KAFKA cores", "MEM GiB", "MEM%", "KAFKA GiB"))
+                 + k("   (node = everything on it incl. app pods)", "90"))
         for nd in sorted(v["nodes"]):
             n = v["nodes"][nd]
-            L.append("%-24s %10s %7s %12s %12s %7s %12s" % (short(nd), fmt((n[0] or 0) / 1000.0, 2), fmt(n[1], 0), fmt((n[4] or 0) / 1000.0, 2),
-                                                          fmt((n[2] or 0) / 1024.0, 1), fmt(n[3], 0), fmt((n[5] or 0) / 1024.0, 1)))
+            L.append("%-24s %10s %s %12s %12s %s %12s" % (short(nd), fmt((n[0] or 0) / 1000.0, 2), lvl("%7s" % fmt(n[1], 0), n[1], 70, 85),
+                                                        fmt((n[4] or 0) / 1000.0, 2), fmt((n[2] or 0) / 1024.0, 1),
+                                                        lvl("%7s" % fmt(n[3], 0), n[3], 80, 90), fmt((n[5] or 0) / 1024.0, 1)))
         # disks
         L.append(bar)
-        L.append("%-28s %22s %22s %8s %12s %16s" % ("BROKER DISK", "data-0 used/size GB", "data-1 used/size GB", "TOTAL%", "GROWTH MB/m", "TO %d%% AT RATE" % self.disk_lim))
+        L.append(hd("%-28s %22s %22s %8s %12s %16s" % ("BROKER DISK", "data-0 used/size GB", "data-1 used/size GB", "TOTAL%", "GROWTH MB/m", "TO %d%% AT RATE" % self.disk_lim)))
         for b in sorted(v["disks"]):
             dl = v["disks"][b]
             cells = []
@@ -665,27 +712,31 @@ echo "##END"
             eta = None
             if g and g > 0 and tsz:
                 eta = (tsz * self.disk_lim / 100.0 - tu) / g
-            L.append("%-28s %22s %22s %8s %12s %16s" % (b[-28:], cells[0], cells[1], fmt(tu * 100.0 / tsz if tsz else None, 2), fmt(gm, 1),
-                                                        hms(eta) if eta is not None and eta < 360000 else "-"))
+            tp = tu * 100.0 / tsz if tsz else None
+            L.append("%-28s %22s %22s %s %12s %16s" % (b[-28:], cells[0], cells[1], lvl("%8s" % fmt(tp, 2), tp, 60, self.disk_lim), fmt(gm, 1),
+                                                     hms(eta) if eta is not None and eta < 360000 else "-"))
         # groups
         L.append(bar)
-        L.append("%-34s %8s %12s %12s" % ("CONSUMER GROUP", "MEMBERS", "CONSUMED/s", "LAG"))
+        L.append(hd("%-34s %8s %12s %12s" % ("CONSUMER GROUP", "MEMBERS", "CONSUMED/s", "LAG")))
         for g in sorted(v["grows"]):
             r = v["grows"][g]
-            L.append("%-34s %8d %12s %12s" % (g, r["members"], fmt(r["cr"], 1), str(r["lag"]) if r["known"] else "-"))
+            L.append("%-34s %s %12s %s" % (g, lvl("%8d" % r["members"], r["members"], 2.5, 1.5, high_is_bad=False),
+                                         fmt(r["cr"], 1), lvl("%12s" % (str(r["lag"]) if r["known"] else "-"), r["lag"] if r["known"] else None, 2000, 10000)))
         if not v["grows"]:
-            L.append("  (no kpt groups yet)")
+            L.append(k("  (no kpt groups yet)", "90"))
         cl = v["top"].get(self.pod)
         if cl:
-            L.append("client pod %s: cpu %.2f cores, mem %.1f GiB (limit 24Gi)" % (self.pod, (cl[0] or 0) / 1000.0, (cl[1] or 0) / 1024.0))
+            cc, cm = (cl[0] or 0) / 1000.0, (cl[1] or 0) / 1024.0
+            L.append("%s %s: cpu %s cores (limit 12), mem %s GiB (limit 24)" % (
+                hd("CLIENT POD"), self.pod, lvl("%.2f" % cc, cc, 10, 11.5), lvl("%.1f" % cm, cm, 18, 22)))
         L.append(bar)
         if self.stop_reason:
-            L.append("AUTO-STOP: " + self.stop_reason)
+            L.append(k("AUTO-STOP: " + self.stop_reason, "31", "1"))
         for w in self.warn[:8]:
-            L.append("WARNING: " + w)
+            L.append(k("WARNING: " + w, "31", "1"))
         if phase == "DRAIN":
-            L.append("producers done - waiting for consumers to drain (lag 0 twice, max %ds)" % self.drain_max)
-        L.append("Ctrl+C = menu (stop test / detach / continue)    data: %s" % self.rd)
+            L.append(k("producers done - waiting for consumers to drain (lag 0 twice, max %ds)" % self.drain_max, "36"))
+        L.append(k("Ctrl+C = menu (stop test / detach / continue)    data: %s" % self.rd, "90"))
         sys.stdout.write("\033[2J\033[H" + "\n".join(L) + "\n")
         sys.stdout.flush()
 

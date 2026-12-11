@@ -1,4 +1,4 @@
-KAFKA PT KIT - perf-kafka (SBI ePay 2.0)                         version 2026-12-10.4
+KAFKA PT KIT - perf-kafka (SBI ePay 2.0)                         version 2026-12-11.1
 ==================================================================================
 Put all files in ONE directory on the bastion, e.g. kafka-pt/
   kpt.conf        settings (namespace, cluster, suffix -pt, disk limit 70%, refresh 15s)
@@ -43,3 +43,9 @@ Producers: kafka-producer-perf-test, acks=all + PRODUCER_PROPS from kpt.conf (li
 
 Report author is set in kpt.conf (REPORT_AUTHOR / REPORT_ROLE).
 Rebuild an old run's report with the new layout: ./kpt-run.sh --report kpt_20261210_192202
+
+Live screen colours: STARTING (yellow), LOAD RUNNING (green), DRAINING (cyan), STOPPED (red); values green/yellow/red.
+  Turn off with COLOR="0" in kpt.conf or NO_COLOR=1 ./kpt-run.sh
+Report sections: 1 setup | 2 result per step | 3 first minute of load | 4 pods | 5 nodes | 6 storage (allocated/used/available)
+  | 7 produced vs consumed per topic | 8 latency (whole-run + steady after 2 min) | 9 charts | 10 overall summary | 11 how to read
+  Every table has a TOTAL row.
