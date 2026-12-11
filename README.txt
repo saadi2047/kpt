@@ -49,3 +49,16 @@ Live screen colours: STARTING (yellow), LOAD RUNNING (green), DRAINING (cyan), S
 Report sections: 1 setup | 2 result per step | 3 first minute of load | 4 pods | 5 nodes | 6 storage (allocated/used/available)
   | 7 produced vs consumed per topic | 8 latency (whole-run + steady after 2 min) | 9 charts | 10 overall summary | 11 how to read
   Every table has a TOTAL row.
+
+
+BACKGROUND MODE (2026-12-11) - network/SSH drops do not affect the test
+  BG_MONITOR="1" in kpt.conf (default). ./kpt-run.sh starts the load in the pod, then starts the
+  monitor + report builder with nohup/setsid on the bastion, then shows the live screen (viewer).
+  ./kpt-run.sh --watch [RUN]   open the live screen again (Ctrl+C closes only the viewer)
+  ./kpt-run.sh --attach [RUN]  after a disconnect: restarts the monitor if it died, then the live screen
+  ./kpt-run.sh --stop [RUN]    stop the test (monitor then drains, saves data, builds the report)
+  ./kpt-run.sh --list          shows finished / running runs
+  monitor log: runs/<RUN>/monitor.log   latest screen: runs/<RUN>/screen.txt
+CLIENT POD
+  CLIENT_NODE / CLIENT_CPU_* / CLIENT_MEM_* in kpt.conf. ./kpt-setup.sh pod re-creates a running pod
+  if its node or limits differ (asks first; run ./kpt-setup.sh payload afterwards).

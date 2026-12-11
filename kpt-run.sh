@@ -1,12 +1,13 @@
 #!/bin/bash
 # kpt-run.sh - Kafka PT run for perf-kafka
 #   ./kpt-run.sh                 new run: asks mode, msg/sec, duration, shows plan + disk check, confirm, start
-#   ./kpt-run.sh --attach [RUN]  re-open live monitor (test keeps running in the pod if you detached)
+#   ./kpt-run.sh --watch [RUN]   live screen of a running test (Ctrl+C closes only the viewer)
+#   ./kpt-run.sh --attach [RUN]  after a disconnect: restarts the background monitor if it died, then shows the live screen
 #   ./kpt-run.sh --stop [RUN]    stop producers + consumers of a run
 #   ./kpt-run.sh --report [RUN]  rebuild the HTML report of a run
 #   ./kpt-run.sh --list          list runs
 # RUN defaults to the latest run in ./runs
-KPT_RUN_VERSION="2026-12-10.4"
+KPT_RUN_VERSION="2026-12-11.1"
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$DIR/kpt.conf" ] || { echo "ERROR: kpt.conf not found in $DIR"; exit 1; }
@@ -31,6 +32,33 @@ pick_run() {
     RD="$(latest_run)"
   fi
   [ -n "$RD" ] && [ -f "$RD/run.env" ] || die "run not found (see ./kpt-run.sh --list)"
+}
+
+# background monitor: survives SSH/network drops (nohup + setsid), builds the report at the end
+mon_alive() { pgrep -f "kpt-monitor.py $1\$" >/dev/null 2>&1; }
+start_bg() {
+  if mon_alive "$1"; then say "monitor already running in background for $(basename "$1")"; return; fi
+  ( cd "$DIR" && KPT_BG=1 nohup setsid bash -c "python3 '$DIR/kpt-monitor.py' '$1'; [ -f '$1/monitor.done' ] && python3 '$DIR/kpt-report.py' '$1'" \
+      > "$1/monitor.log" 2>&1 < /dev/null & )
+  sleep 2
+  mon_alive "$1" && say "monitor started in background (log: $1/monitor.log)" || say "WARNING: background monitor did not start - see $1/monitor.log"
+}
+# viewer only: Ctrl+C closes the viewer, the test and the monitor keep running
+watch_run() {
+  local rd="$1" run; run="$(basename "$1")"
+  trap 'printf "\n"; say "viewer closed - test keeps running.  re-open: ./kpt-run.sh --watch $run   stop: ./kpt-run.sh --stop $run"; exit 0' INT
+  while :; do
+    printf '\033[2J\033[H'
+    if [ -f "$rd/screen.txt" ]; then cat "$rd/screen.txt"; else say "waiting for the first monitor cycle ..."; fi
+    printf '\033[90mVIEWER (Ctrl+C = close viewer only, test keeps running) | stop: ./kpt-run.sh --stop %s\033[0m\n' "$run"
+    if [ -f "$rd/report.html" ] && ! mon_alive "$rd"; then
+      say ""; tail -n 8 "$rd/monitor.log" 2>/dev/null; say "report: $rd/report.html"; exit 0
+    fi
+    if ! mon_alive "$rd" && [ ! -f "$rd/monitor.done" ]; then
+      say ""; say "WARNING: background monitor is not running. restart it: ./kpt-run.sh --attach $run"; exit 1
+    fi
+    sleep 5
+  done
 }
 
 # menu "title" "manual prompt" default_no option1 option2 ...   -> answer in VAL (Enter = default_no)
@@ -70,9 +98,15 @@ case "$1" in
     exit 0 ;;
   --attach)
     pick_run "$2"
-    python3 "$DIR/kpt-monitor.py" "$RD"
-    [ -f "$RD/monitor.done" ] && python3 "$DIR/kpt-report.py" "$RD"
-    exit 0 ;;
+    if [ -f "$RD/monitor.done" ]; then
+      [ -f "$RD/report.html" ] || python3 "$DIR/kpt-report.py" "$RD"
+      say "run finished. report: $RD/report.html"; exit 0
+    fi
+    start_bg "$RD"
+    watch_run "$RD" ;;
+  --watch)
+    pick_run "$2"
+    watch_run "$RD" ;;
   --stop)
     pick_run "$2"
     # shellcheck disable=SC1091
@@ -351,6 +385,15 @@ oc exec -i -n "$NS" "$POD" -c client -- bash -c "cat > $PR/stop.sh" < "$RD/stop.
 oc exec -n "$NS" "$POD" -c client -- bash -c "nohup bash $PR/start.sh > $PR/start.log 2>&1 < /dev/null &" || die "launch failed"
 say "load started in pod (consumers first, producers after groups are Stable)"
 sleep 2
+if [ "${BG_MONITOR:-1}" = "1" ]; then
+  start_bg "$RD"
+  say "the test now runs independent of this SSH session."
+  say "  live screen : ./kpt-run.sh --watch $RUN   (Ctrl+C closes the viewer only)"
+  say "  stop test   : ./kpt-run.sh --stop $RUN"
+  say "  report      : built automatically at the end -> $RD/report.html"
+  sleep 3
+  watch_run "$RD"
+fi
 python3 "$DIR/kpt-monitor.py" "$RD"
 if [ -f "$RD/monitor.done" ]; then
   python3 "$DIR/kpt-report.py" "$RD"

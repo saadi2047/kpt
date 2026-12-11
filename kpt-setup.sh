@@ -7,7 +7,7 @@
 #   ./kpt-setup.sh payload   copy-in  : build text payload files inside kpt-client
 #   ./kpt-setup.sh status    read-only: client pod, -pt topics, kpt-* groups
 #   ./kpt-setup.sh cleanup   MUTATING : delete -pt topics, kpt-* groups, client pod
-KPT_SETUP_VERSION="2026-12-10.6"
+KPT_SETUP_VERSION="2026-12-11.1"
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -f "$DIR/kpt.conf" ] || { echo "ERROR: kpt.conf not found in $DIR"; exit 1; }
@@ -53,7 +53,19 @@ do_check() {
 }
 
 do_pod() {
-  if pod_ok; then say "$POD already Running"; return; fi
+  CR="${CLIENT_CPU_REQUEST:-2}"; CL="${CLIENT_CPU_LIMIT:-12}"; MR="${CLIENT_MEM_REQUEST:-12Gi}"; ML="${CLIENT_MEM_LIMIT:-24Gi}"
+  if pod_ok; then
+    CUR_NODE=$(oc get pod "$POD" -n "$NS" -o jsonpath='{.spec.nodeName}')
+    CUR_LIM=$(oc get pod "$POD" -n "$NS" -o jsonpath='{.spec.containers[0].resources.limits.cpu}/{.spec.containers[0].resources.limits.memory}')
+    if { [ -z "${CLIENT_NODE:-}" ] || [ "$CUR_NODE" = "$CLIENT_NODE" ]; } && [ "$CUR_LIM" = "$CL/$ML" ]; then
+      say "$POD already Running on $CUR_NODE (limit cpu/mem $CUR_LIM)"; return
+    fi
+    say "$POD is Running on $CUR_NODE with limit cpu/mem $CUR_LIM"
+    say "kpt.conf wants: node ${CLIENT_NODE:-auto}, limit cpu/mem $CL/$ML"
+    say "note: payload files in the pod are lost - run ./kpt-setup.sh payload after this"
+    ask "MUTATING: delete $POD and create it again with the kpt.conf settings? (no test may be running)" || { say "cancelled"; return; }
+    oc delete pod "$POD" -n "$NS" --wait=true || die "delete failed"
+  fi
   if oc get pod "$POD" -n "$NS" >/dev/null 2>&1; then
     say "existing $POD is not Running:"
     oc get pod "$POD" -n "$NS" -o wide
@@ -92,7 +104,7 @@ do_pod() {
     [ -z "${CLIENT_IMAGE:-}" ] && say "  WARNING  : no non-Kafka node found with this image cached - the pull may fail (set CLIENT_IMAGE or CLIENT_NODE in kpt.conf)"
   fi
   say "  pull secrets: ${PSEC:-none}"
-  say "  resources: request 2 cpu / 12Gi, limit 12 cpu / 24Gi"
+  say "  resources: request $CR cpu / $MR, limit $CL cpu / $ML"
   ask "Create $POD?" || { say "cancelled"; return; }
   if [ -n "$NODE" ]; then
     PLACE="  nodeName: $NODE"
@@ -130,8 +142,8 @@ $PLACE
     imagePullPolicy: IfNotPresent
     command: ["sleep", "infinity"]
     resources:
-      requests: {cpu: "2", memory: "12Gi"}
-      limits: {cpu: "12", memory: "24Gi"}
+      requests: {cpu: "$CR", memory: "$MR"}
+      limits: {cpu: "$CL", memory: "$ML"}
     volumeMounts:
     - {name: work, mountPath: $WORK}
   volumes:

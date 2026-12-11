@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-VERSION = "2026-12-11.2"
+VERSION = "2026-12-11.4"
 
 # ------------------------------------------------------------------ helpers
 def run(cmd, timeout=90, inp=None):
@@ -236,8 +236,9 @@ class Monitor(object):
         self.started_epoch = None
         conf_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kpt.conf")
         conf = load_env(conf_p) if os.path.exists(conf_p) else {}
+        self.bg = os.environ.get("KPT_BG") == "1"    # background mode: no terminal, frames only in screen.txt
         self.color = (os.environ.get("NO_COLOR") is None and conf.get("COLOR", "1") != "0"
-                      and (sys.stdout.isatty() or os.environ.get("FORCE_COLOR") is not None))
+                      and (sys.stdout.isatty() or self.bg or os.environ.get("FORCE_COLOR") is not None))
         o = lambda n, h: CsvOut(os.path.join(rd, n), h)
         self.c_pods = o("samples_pods.csv", ["ts", "elapsed_s", "phase", "step", "pod", "node", "role", "cpu_m", "mem_mi", "restarts"])
         self.c_nodes = o("samples_nodes.csv", ["ts", "elapsed_s", "phase", "step", "node", "cpu_m", "cpu_pct", "mem_mi", "mem_pct", "kafka_cpu_m", "kafka_mem_mi"])
@@ -786,8 +787,12 @@ echo "##END"
         cl = v["top"].get(self.pod)
         if cl:
             cc, cm = (cl[0] or 0) / 1000.0, (cl[1] or 0) / 1024.0
-            L.append("%s %s: cpu %s cores (limit 12), mem %s GiB (limit 24)" % (
-                hd("CLIENT POD"), self.pod, lvl("%.2f" % cc, cc, 10, 11.5), lvl("%.1f" % cm, cm, 18, 22)))
+            pr = self.pres.get(self.pod) or (None, None, None, None)
+            lc = (pr[2] or 12000) / 1000.0
+            lm = (pr[3] or 24576) / 1024.0
+            L.append("%s %s: cpu %s cores (limit %g), mem %s GiB (limit %g)" % (
+                hd("CLIENT POD"), self.pod, lvl("%.2f" % cc, cc, lc * 0.85, lc * 0.97), lc,
+                lvl("%.1f" % cm, cm, lm * 0.75, lm * 0.9), lm))
         L.append(bar)
         if self.stop_reason:
             L.append(k("AUTO-STOP: " + self.stop_reason, "31", "1"))
@@ -795,9 +800,22 @@ echo "##END"
             L.append(k("WARNING: " + w, "31", "1"))
         if phase == "DRAIN":
             L.append(k("producers done - waiting for consumers to drain (lag 0 twice, max %ds)" % self.drain_max, "36"))
-        L.append(k("Ctrl+C = menu (stop test / detach / continue)    data: %s" % self.rd, "90"))
-        sys.stdout.write("\033[2J\033[H" + "\n".join(L) + "\n")
-        sys.stdout.flush()
+        if not self.bg:
+            L.append(k("Ctrl+C = menu (stop test / detach / continue)    data: %s" % self.rd, "90"))
+        else:
+            L.append(k("background monitor (safe if SSH drops)    data: %s" % self.rd, "90"))
+        frame = "\n".join(L) + "\n"
+        # always keep the latest frame in screen.txt (read by ./kpt-run.sh --watch)
+        try:
+            tmp = os.path.join(self.rd, ".screen.tmp")
+            with open(tmp, "w") as f:
+                f.write(frame)
+            os.replace(tmp, os.path.join(self.rd, "screen.txt"))
+        except OSError:
+            pass
+        if not self.bg:
+            sys.stdout.write("\033[2J\033[H" + frame)
+            sys.stdout.flush()
 
     # -------------------------------------------------------------- finish
     def finish(self, reason):
