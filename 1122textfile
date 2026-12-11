@@ -10,3 +10,6 @@ python3 kpt-monitor.py 2>&1 | head -1; grep -m1 VERSION kpt-report.py
 ./kpt-run.sh --list
 ./kpt-run.sh --report kpt_20261211_XXXXXX
 
+
+oc exec -n perf-kafka perf-kafka-cluster-broker-0 -c kafka -- grep -E '^(anon|file|active_file) ' /sys/fs/cgroup/memory.stat
+
