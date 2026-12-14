@@ -1,0 +1,28 @@
+Kafka Performance Test Results – perf-kafka (1340 to 2500 msg/sec)
+
+
+Hi Team,
+
+Please find below the results of the Kafka performance testing done on the perf-kafka cluster (3 brokers + 3 controllers, replication factor 3, min in-sync replicas 2).
+
+We ran four load tests of about 60 minutes each, at 1340 msg/sec (300 TPS as per the sheet), 1750 msg/sec, 2160 msg/sec and 2500 msg/sec, across all 42 topics. In every run, all messages produced were consumed successfully, with no producer errors and no under-replicated partitions.
+
+The CPU and memory tables for the Kafka pods and Kafka nodes are attached / pasted below.
+
+Kafka pods (3 brokers + 3 controllers):
+CPU stayed between 3.5 and 3.8 cores on average (peak about 5.3 cores) at all four load levels, out of 46.5 cores allocatable across the three Kafka nodes. That is about 8% average and about 11% at peak.
+Memory stayed at about 30 GiB in total (about 6 GiB per broker and about 3.7 GiB per controller) out of 279.6 GiB allocatable, which is about 11%. Memory did not increase with load.
+
+Kafka nodes (kafbroker1, kafbroker2, kafbroker3 – 15.5 cores and 93.2 GiB each):
+Node figures include the application pods that also run on these nodes, so they are higher than the Kafka pod figures. Total node CPU was 8.4 to 9.2 cores out of 46.5, and node memory was 121.6 to 177.4 GiB out of 279.6. The node memory also includes Linux file cache, which the system releases automatically when needed.
+
+Observation on storage:
+Storage grows in line with the message rate, at about 17 GB per broker per hour for every 1000 msg/sec. At 1340 msg/sec this is about 22 GB per broker per hour. With the current 200 GB per broker and 7-day retention, continuous load at this rate would need more disk or a shorter retention period. We suggest reviewing the expected daily message volume and retention so the disk can be sized correctly.
+
+Summary: Kafka handled up to 2500 msg/sec with low CPU and memory usage and no message loss. CPU and memory are not a constraint at these load levels; storage and retention planning is the main item to finalise.
+
+Please let us know if you need the detailed HTML reports for any of the runs.
+
+Regards,
+Saadi M Muzzammil
+Sr. Kafka Administrator
