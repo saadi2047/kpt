@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 
-VERSION = "2026-12-11.4"
+VERSION = "2026-12-14.1"
 
 # ------------------------------------------------------------------ helpers
 def run(cmd, timeout=90, inp=None):
@@ -232,6 +232,9 @@ class Monitor(object):
         self.warn = []
         self.nodes_alloc = {}
         self.pres = {}            # pod -> (req_cpu_m, req_mem_mi, lim_cpu_m, lim_mem_mi)
+        self.pstat = {}           # pod -> [samples, cpu_sum, cpu_peak, mem_sum, mem_peak] during load ("__kafka__" = brokers+controllers)
+        self.xalloc = {}          # allocatable of non-Kafka nodes that run perf-kafka pods
+        self.xtried = set()
         self.missing = set()
         self.started_epoch = None
         conf_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kpt.conf")
@@ -519,6 +522,34 @@ echo "##END"
                 c, m = top.get(n, (None, None))
                 self.c_pods.row([int(ts), int(el), phase, step, n, d["node"], d["role"], fmt(c, 0), fmt(m, 0), d["restarts"]])
 
+        # per-pod avg / peak during the load phase
+        if phase in ("RUNNING", "DRAIN"):
+            kc_ = km_ = 0.0
+            kn_ = False
+            for n, d in pods.items():
+                c, m = top.get(n, (None, None))
+                if c is None:
+                    continue
+                m = m or 0.0
+                s_ = self.pstat.setdefault(n, [0, 0.0, 0.0, 0.0, 0.0])
+                s_[0] += 1; s_[1] += c; s_[2] = max(s_[2], c); s_[3] += m; s_[4] = max(s_[4], m)
+                if d["role"] in ("broker", "controller"):
+                    kc_ += c; km_ += m; kn_ = True
+            if kn_:
+                s_ = self.pstat.setdefault("__kafka__", [0, 0.0, 0.0, 0.0, 0.0])
+                s_[0] += 1; s_[1] += kc_; s_[2] = max(s_[2], kc_); s_[3] += km_; s_[4] = max(s_[4], km_)
+        # allocatable of other nodes that run perf-kafka pods (asked once per node)
+        need = sorted(set(d["node"] for d in pods.values() if d.get("node") and d["node"] not in ("<none>",))
+                      - set(self.nodes_alloc) - set(self.xalloc) - self.xtried)
+        if need and self.nodes_alloc:
+            self.xtried.update(need)
+            rc3, o3, _ = run(["oc", "get", "node"] + need + ["-o",
+                             'jsonpath={range .items[*]}{.metadata.name}{" "}{.status.allocatable.cpu}{" "}{.status.allocatable.memory}{"\\n"}{end}'], 30)
+            for line in o3.splitlines():
+                p = line.split()
+                if len(p) == 3:
+                    self.xalloc[p[0]] = (cpu_m(p[1]), mem_mi(p[2]))
+
         # top nodes (+ kafka share)
         nodes = {}
         for line in "\n".join(v[1] for k, v in res.items() if k.startswith("tn:")).splitlines():
@@ -734,6 +765,34 @@ echo "##END"
             L.append("%s cpu %s of %s cores (%s)   mem %s of %s GiB (%s)   = 3 brokers + 3 controllers vs 3 Kafka nodes allocatable" % (
                 k("KAFKA PODS TOTAL", "36", "1"), k("%.2f" % kc, "1"), fmt(ac, 1), lvl("%.1f%%" % (kc * 100 / ac) if ac else "-", kc * 100 / ac if ac else None, 70, 85),
                 k("%.1f" % km, "1"), fmt(am, 1), lvl("%.1f%%" % (km * 100 / am) if am else "-", km * 100 / am if am else None, 80, 90)))
+        # perf-kafka pods: now / avg / peak (load phase) / allocatable, in cores and GiB
+        L.append(bar)
+        L.append(hd("%-34s %-14s %6s %6s %6s %6s | %6s %6s %6s %6s" % ("PERF-KAFKA PODS", "NODE", "CPU", "avg", "peak", "alloc", "MEM GiB", "avg", "peak", "alloc"))
+                 + k("  (avg/peak since load start; alloc = limit, else node)", "90"))
+        order = {"broker": 0, "controller": 1, "client": 3}
+        def pal(n_, d_):
+            r_ = self.pres.get(n_) or (None, None, None, None)
+            na = self.nodes_alloc.get(d_["node"]) or self.xalloc.get(d_["node"]) or (None, None)
+            c_ = r_[2] if r_[2] else na[0]
+            m_ = r_[3] if r_[3] else na[1]
+            return (c_ / 1000.0 if c_ else None), (m_ / 1024.0 if m_ else None)
+        def prow(label, node, cur, st_, alc):
+            c, m = cur
+            av = (st_[1] / st_[0] / 1000.0, st_[3] / st_[0] / 1024.0) if st_ and st_[0] else (None, None)
+            pk = (st_[2] / 1000.0, st_[4] / 1024.0) if st_ and st_[0] else (None, None)
+            cpct = c * 100.0 / alc[0] if (c is not None and alc[0]) else None
+            mpct = m * 100.0 / alc[1] if (m is not None and alc[1]) else None
+            return "%-34s %-14s %s %6s %6s %6s | %s %6s %6s %6s" % (
+                label[:34], node, lvl("%6s" % fmt(c, 2), cpct, 70, 90), fmt(av[0], 2), fmt(pk[0], 2), fmt(alc[0], 1),
+                lvl("%6s" % fmt(m, 1), mpct, 75, 90), fmt(av[1], 1), fmt(pk[1], 1), fmt(alc[1], 1))
+        for n_ in sorted(v["pods"], key=lambda x: (order.get(v["pods"][x]["role"], 2), x)):
+            d_ = v["pods"][n_]
+            cm_ = v["top"].get(n_)
+            cur = ((cm_[0] / 1000.0 if cm_ and cm_[0] is not None else None), (cm_[1] / 1024.0 if cm_ and cm_[1] is not None else None))
+            lab = n_[len(self.cluster) + 1:] if n_.startswith(self.cluster + "-") else n_
+            L.append(prow(lab, short(d_["node"]), cur, self.pstat.get(n_), pal(n_, d_)))
+        if kp:
+            L.append(k(prow("TOTAL Kafka (3 brokers + 3 ctl)", "3 nodes", (kc, km), self.pstat.get("__kafka__"), (ac or None, am or None)), "1"))
         # nodes
         L.append(bar)
         L.append(hd("%-14s %18s %6s %10s %8s %20s %6s %10s %8s" % ("KAFKA NODE", "CPU used/alloc", "CPU%", "free cores", "KAFKA", "MEM used/alloc GiB", "MEM%", "free GiB", "KAFKA"))
