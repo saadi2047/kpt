@@ -26,3 +26,15 @@ Please let us know if you need the detailed HTML reports for any of the runs.
 Regards,
 Saadi M Muzzammil
 Sr. Kafka Administrator
+
+
+
+
+
+Hi team, please allow the following connection for NEFT/RTGS on the pre-prod DC cluster:
+
+Source: 10.191.153.202 and 10.191.153.200 (egress IPs of the pre-prod DC OpenShift cluster)
+Destination: 10.176.10.213 (IPH MQ)
+Ports: TCP 2001 and 2005
+
+Right now the connection times out from pre-prod DC, while the same ports work from the pre-prod cluster.
